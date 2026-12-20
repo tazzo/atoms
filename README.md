@@ -14,6 +14,7 @@ The long-term goal is a fast, programmable sandbox where simple, energy-conservi
     2. **Covalent bond-order well**: smooth quintic switching $b_{ij}(r) \in [0, 1]$, storing real negative binding energy $-D_{ij} b_{ij}$ inside the bond (even identical electronegative pairs like O–O stabilize!).
     3. **Valence saturation penalty**: smooth over-coordination energy $\frac{k}{2} \max(0, C_i - V_i)^2$ limiting bonds (e.g. `H=1`, `O=2`, `C=4`).
     4. **Dynamic electronegativity & electrostatics**: bond-induced partial charges $q_i = \sum_j \kappa_q (\chi_j - \chi_i) b_{ij}$ + smoothly cut-off Coulomb forces (with full chain-rule gradient!).
+    5. **Conservative snap-lock bonds**: when a pair with free valence drops into the well (`b ≥ 0.80`), radial collision speed is damped symmetrically (`snap_damping = 0.85`, preserving total momentum to machine precision) and the exact removed kinetic energy is stored inside `E_stored` per bond — released right back into equal-and-opposite separating velocity if a strong collision breaks the bond (`b ≤ 0.12`).
   - **Molecule tracking**: **Union-Find** connected components and Hill-like formula census (`H2`, `HO`, `H2O`, `CO`, `CHO`, `CH2O`, ...).
 - **Headless CLI (`crates/atoms-cli`)**: Fast runner reporting `KE`, `PE_bond`, `PE_val`, `PE_elec`, `E_total`, `dE/E0`, bonds, molecule count, and top formulas (plus `--csv`).
 - **Interactive & Headless GPU Viewer (`crates/atoms-viewer`)**:

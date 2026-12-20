@@ -15,6 +15,7 @@ pub enum ColorMode {
 pub struct EnergySample {
     pub ke: f64,
     pub pe_bond: f64,
+    pub internal: f64,
     pub total: f64,
 }
 
@@ -72,6 +73,7 @@ impl UiState {
         self.energy_history.push_back(EnergySample {
             ke: d.energy.kinetic,
             pe_bond: d.energy.bond,
+            internal: d.energy.internal,
             total: d.energy.total(),
         });
     }
@@ -221,7 +223,7 @@ pub fn build_ui(
                     ui.label(RichText::new("System & Molecules").strong());
                     ui.horizontal_wrapped(|ui| {
                         ui.monospace(format!("N={}", sim.particles.len()));
-                        ui.monospace(format!("bonds={}", diag.bond_count));
+                        ui.monospace(format!("bonds={} ({} lock)", diag.bond_count, diag.locked_bond_count));
                         ui.monospace(format!("mols={}", diag.molecules.bonded_molecules));
                         ui.monospace(format!("max={}", diag.molecules.largest_size));
                     });
@@ -245,6 +247,10 @@ pub fn build_ui(
 
                         ui.label(RichText::new("Bond well (PE_bond)").color(Color32::from_rgb(95, 215, 165)));
                         ui.monospace(format!("{:>8.2}", diag.energy.bond));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Stored in bonds (E_int)").color(Color32::from_rgb(185, 145, 255)));
+                        ui.monospace(format!("{:>8.2}", diag.energy.internal));
                         ui.end_row();
 
                         ui.label(RichText::new("Repulsion + Wall").color(Color32::from_rgb(165, 185, 210)));
@@ -323,18 +329,23 @@ pub fn build_ui(
                     forces_header.show(ui, |ui| {
                         let mut changed = false;
                         changed |= ui.checkbox(&mut sim.config.forces.enable_bonds, "Enable covalent bonds").changed();
+                        changed |= ui.checkbox(&mut sim.config.forces.enable_snap, "Snap-lock bonds (store KE)").changed();
                         changed |= ui.checkbox(&mut sim.config.forces.enable_electrostatics, "Enable electrostatics (χ)").changed();
                         changed |= ui
-                            .add(egui::Slider::new(&mut sim.config.forces.repulsion_epsilon, 2.0..=30.0).text("Repulsion ε"))
+                            .add(egui::Slider::new(&mut sim.config.forces.repulsion_epsilon, 2.0..=40.0).text("Repulsion ε"))
                             .changed();
                         changed |= ui
-                            .add(egui::Slider::new(&mut sim.config.forces.bond_depth, 0.0..=8.0).text("Bond depth D"))
+                            .add(egui::Slider::new(&mut sim.config.forces.bond_depth, 0.0..=14.0).text("Bond depth D"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut sim.config.forces.snap_damping, 0.0..=1.0).text("Snap damping"))
+                            .on_hover_text("Fraction of radial collision speed stored inside the bond on capture")
                             .changed();
                         changed |= ui
                             .add(egui::Slider::new(&mut sim.config.forces.bond_outer, 0.3..=2.0).text("Bond range"))
                             .changed();
                         changed |= ui
-                            .add(egui::Slider::new(&mut sim.config.forces.valence_stiffness, 0.0..=30.0).text("Valence k"))
+                            .add(egui::Slider::new(&mut sim.config.forces.valence_stiffness, 0.0..=45.0).text("Valence k"))
                             .changed();
                         changed |= ui
                             .add(
@@ -423,7 +434,7 @@ pub fn build_ui(
             let ke = 0.5 * p.mass * p.vel.norm_sq();
 
             // Gather active bonds involving this atom
-            let neighbor_bonds: Vec<(usize, String, f64, f64, f64)> = sim
+            let neighbor_bonds: Vec<(usize, String, f64, f64, f64, f64, bool)> = sim
                 .bonds
                 .iter()
                 .filter_map(|b| {
@@ -437,7 +448,7 @@ pub fn build_ui(
                     let sym = sim.config.species[sim.particles[other].species_idx]
                         .symbol
                         .clone();
-                    Some((other, sym, b.distance, b.order, b.bond_energy))
+                    Some((other, sym, b.distance, b.order, b.bond_energy, b.stored_energy, b.locked))
                 })
                 .collect();
 
@@ -486,18 +497,19 @@ pub fn build_ui(
                     if neighbor_bonds.is_empty() {
                         ui.label(RichText::new("No active bonds").weak().small());
                     } else {
-                        for (other, sym, dist, order, energy) in neighbor_bonds.iter().take(6) {
+                        for (other, sym, dist, order, energy, stored, locked) in neighbor_bonds.iter().take(6) {
                             ui.horizontal(|ui| {
                                 if ui.small_button(format!("#{other} {sym}")).clicked() {
                                     ui_state.selected_atom = Some(*other);
                                 }
-                                ui.monospace(format!("r={dist:.2} b={order:.2} V={energy:+.2}"));
+                                let lock_tag = if *locked { format!(" [+{stored:.1}]") } else { String::new() };
+                                ui.monospace(format!("r={dist:.2} b={order:.2} V={energy:+.1}{lock_tag}"));
                             });
                         }
                     }
 
                     // Live effective potential plot against strongest bonded neighbor (or same species)
-                    if let Some(&(other_idx, _, dist, order, _)) = neighbor_bonds
+                    if let Some(&(other_idx, _, dist, order, _, _, _)) = neighbor_bonds
                         .iter()
                         .max_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
                     {
@@ -557,7 +569,7 @@ fn draw_energy_chart(ui: &mut egui::Ui, history: &VecDeque<EnergySample>) {
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
     for s in history {
-        for v in [s.ke, s.pe_bond, s.total] {
+        for v in [s.ke, s.pe_bond, s.internal, s.total] {
             min_v = min_v.min(v);
             max_v = max_v.max(v);
         }
@@ -585,6 +597,7 @@ fn draw_energy_chart(ui: &mut egui::Ui, history: &VecDeque<EnergySample>) {
 
     let series: &[(Color32, fn(&EnergySample) -> f64)] = &[
         (Color32::from_rgb(95, 215, 165), |s| s.pe_bond),
+        (Color32::from_rgb(185, 145, 255), |s| s.internal),
         (Color32::from_rgb(245, 175, 85), |s| s.ke),
         (Color32::from_rgb(235, 240, 248), |s| s.total),
     ];

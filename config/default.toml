@@ -1,25 +1,27 @@
-# Default configuration for Phase 2 (2D CHON simplified chemistry: H + O + N + C)
+# Default configuration for Phase 2 (2D CHON simplified chemistry with snap-lock bonds)
 # Run with: atoms-viewer --config config/default.toml
 
 dimension = 2
 seed = 42
 box_size = [36.0, 36.0, 36.0]
-dt = 0.0020
-initial_speed = 0.55
+dt = 0.0018
+initial_speed = 0.85
 boundary = "soft_walls"
 
 [wall]
-epsilon = 20.0
+epsilon = 24.0
 cutoff = 1.1
 
 [forces]
 enable_bonds = true
 enable_electrostatics = true
-repulsion_epsilon = 24.0
-bond_depth = 5.5
+repulsion_epsilon = 30.0
+bond_depth = 8.0
 bond_outer = 0.85
-valence_stiffness = 22.0
+valence_stiffness = 28.0
 valence_softness = 0.06
+enable_snap = true
+snap_damping = 0.85
 elec_strength = 3.0
 charge_transfer = 0.55
 elec_softening = 0.65

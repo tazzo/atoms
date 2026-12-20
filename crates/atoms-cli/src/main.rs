@@ -84,7 +84,7 @@ fn make_jsonl_sample(
     let total = diag.energy.total();
 
     format!(
-        "{{\"event\":\"sample\",\"step\":{},\"time\":{:.6},\"temp\":{:.6},\"energy\":{{\"ke\":{:.6},\"rep\":{:.6},\"bond\":{:.6},\"val\":{:.6},\"elec\":{:.6},\"wall\":{:.6},\"total\":{:.6},\"drift_rel\":{:.6e}}},\"momentum_drift\":{:.6e},\"max_speed\":{:.6},\"bonds\":{},\"bonded_molecules\":{},\"free_atoms\":{},\"largest_molecule\":{},\"formulas\":{},\"reaction_delta\":{}}}",
+        "{{\"event\":\"sample\",\"step\":{},\"time\":{:.6},\"temp\":{:.6},\"energy\":{{\"ke\":{:.6},\"rep\":{:.6},\"bond\":{:.6},\"val\":{:.6},\"elec\":{:.6},\"wall\":{:.6},\"internal\":{:.6},\"total\":{:.6},\"drift_rel\":{:.6e}}},\"momentum_drift\":{:.6e},\"max_speed\":{:.6},\"bonds\":{},\"locked_bonds\":{},\"bonded_molecules\":{},\"free_atoms\":{},\"largest_molecule\":{},\"formulas\":{},\"reaction_delta\":{}}}",
         diag.step,
         diag.time,
         temp,
@@ -94,11 +94,13 @@ fn make_jsonl_sample(
         diag.energy.valence,
         diag.energy.electrostatic,
         diag.energy.wall,
+        diag.energy.internal,
         total,
         diag.energy_drift_rel,
         diag.momentum_drift,
         diag.max_speed,
         diag.bond_count,
+        diag.locked_bond_count,
         diag.molecules.bonded_molecules,
         diag.molecules.free_atoms,
         diag.molecules.largest_size,
@@ -274,8 +276,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 steps
             );
             println!(
-                "{:>7} {:>8} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>5} {:>4}  {}",
-                "step", "time", "KE", "PE_bond", "PE_val", "PE_elec", "E_total", "dE/E0", "bonds", "mols", "top molecules"
+                "{:>7} {:>8} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>5} {:>4} {:>4}  {}",
+                "step", "time", "KE", "PE_bond", "E_stored", "PE_val", "E_total", "dE/E0", "bonds", "lock", "mols", "top molecules"
             );
         }
         OutputFormat::Jsonl => {
@@ -315,16 +317,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match format {
             OutputFormat::Table => {
                 println!(
-                    "{:>7} {:>8.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>10.3} {:>+10.2e} {:>5} {:>4}  {}",
+                    "{:>7} {:>8.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>10.3} {:>+10.2e} {:>5} {:>4} {:>4}  {}",
                     d.step,
                     d.time,
                     d.energy.kinetic,
                     d.energy.bond,
+                    d.energy.internal,
                     d.energy.valence,
-                    d.energy.electrostatic,
                     total,
                     d.energy_drift_rel,
                     d.bond_count,
+                    d.locked_bond_count,
                     d.molecules.bonded_molecules,
                     top_str
                 );

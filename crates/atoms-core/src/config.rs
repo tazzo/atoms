@@ -57,6 +57,13 @@ pub struct ForceConfig {
     /// Transition width w for the smooth exclusive valence barrier (smaller = stricter).
     #[serde(default = "default_valence_softness")]
     pub valence_softness: f64,
+    /// When true, forming a bond snaps/damps relative radial motion and stores the
+    /// removed kinetic energy inside the bond (exact energy + momentum conservation).
+    #[serde(default = "default_enable_snap")]
+    pub enable_snap: bool,
+    /// Fraction of radial approach velocity removed on snap capture in [0, 1].
+    #[serde(default = "default_snap_damping")]
+    pub snap_damping: f64,
     /// Medium-range Coulomb coupling constant k_e.
     pub elec_strength: f64,
     /// Partial charge transferred per unit bond order and electronegativity diff.
@@ -71,16 +78,26 @@ fn default_valence_softness() -> f64 {
     0.06
 }
 
+fn default_enable_snap() -> bool {
+    true
+}
+
+fn default_snap_damping() -> f64 {
+    0.85
+}
+
 impl Default for ForceConfig {
     fn default() -> Self {
         Self {
             enable_bonds: true,
             enable_electrostatics: true,
-            repulsion_epsilon: 24.0,
-            bond_depth: 5.5,
+            repulsion_epsilon: 30.0,
+            bond_depth: 8.0,
             bond_outer: 0.85,
-            valence_stiffness: 22.0,
+            valence_stiffness: 28.0,
             valence_softness: default_valence_softness(),
+            enable_snap: default_enable_snap(),
+            snap_damping: default_snap_damping(),
             elec_strength: 3.0,
             charge_transfer: 0.55,
             elec_softening: 0.65,
@@ -200,21 +217,23 @@ impl SimConfig {
             dimension: 2,
             seed: 42,
             box_size: [36.0, 36.0, 36.0],
-            dt: 0.0020,
-            initial_speed: 0.55,
+            dt: 0.0018,
+            initial_speed: 0.85,
             boundary: BoundaryMode::SoftWalls,
             wall: WallConfig {
-                epsilon: 20.0,
+                epsilon: 24.0,
                 cutoff: 1.1,
             },
             forces: ForceConfig {
                 enable_bonds: true,
                 enable_electrostatics: true,
-                repulsion_epsilon: 24.0,
-                bond_depth: 5.5,
+                repulsion_epsilon: 30.0,
+                bond_depth: 8.0,
                 bond_outer: 0.85,
-                valence_stiffness: 22.0,
+                valence_stiffness: 28.0,
                 valence_softness: 0.06,
+                enable_snap: true,
+                snap_damping: 0.85,
                 elec_strength: 3.0,
                 charge_transfer: 0.55,
                 elec_softening: 0.65,
@@ -371,6 +390,12 @@ impl SimConfig {
             "valence_softness" | "forces.valence_softness" => {
                 self.forces.valence_softness = parse_f64()?
             }
+            "enable_snap" | "forces.enable_snap" => {
+                self.forces.enable_snap = parse_bool()?
+            }
+            "snap_damping" | "forces.snap_damping" => {
+                self.forces.snap_damping = parse_f64()?
+            }
             "elec_strength" | "forces.elec_strength" => self.forces.elec_strength = parse_f64()?,
             "charge_transfer" | "forces.charge_transfer" => {
                 self.forces.charge_transfer = parse_f64()?
@@ -445,7 +470,7 @@ impl SimConfig {
          dimension (2|3), seed, dt, initial_speed, boundary (soft_walls|periodic), box (L|WxH|WxHxD)\n  \
          wall.epsilon, wall.cutoff\n  \
          enable_bonds, enable_electrostatics, repulsion_epsilon, bond_depth, bond_outer,\n  \
-         valence_stiffness, valence_softness, elec_strength, charge_transfer, elec_softening, elec_cutoff\n  \
+         valence_stiffness, valence_softness, enable_snap, snap_damping, elec_strength, charge_transfer, elec_softening, elec_cutoff\n  \
          species.<SYMBOL>.<count|mass|radius|valence|chi|name|color>\n\
          Species shorthand:\n  \
          --species N:count=24,mass=2.2,radius=0.44,valence=3,chi=0.72,color=#b088ff"
@@ -486,8 +511,13 @@ impl SimConfig {
         if self.forces.repulsion_epsilon < 0.0 || self.forces.bond_depth < 0.0 || self.forces.bond_outer <= 0.0 {
             return Err("invalid repulsion/bond parameters".into());
         }
-        if self.forces.valence_stiffness < 0.0 || self.forces.valence_softness <= 0.0 || self.forces.elec_softening <= 0.0 || self.forces.elec_cutoff <= 0.0 {
-            return Err("invalid valence/electrostatic parameters".into());
+        if self.forces.valence_stiffness < 0.0
+            || self.forces.valence_softness <= 0.0
+            || !(0.0..=1.0).contains(&self.forces.snap_damping)
+            || self.forces.elec_softening <= 0.0
+            || self.forces.elec_cutoff <= 0.0
+        {
+            return Err("invalid valence/snap/electrostatic parameters".into());
         }
         for (i, len) in self.box_size.iter().enumerate() {
             if self.dimension == 2 && i == 2 {

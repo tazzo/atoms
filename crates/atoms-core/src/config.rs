@@ -52,7 +52,11 @@ pub struct ForceConfig {
     /// Extra distance beyond (r_i + r_j) where bond order decays smoothly to 0.
     pub bond_outer: f64,
     /// Over-coordination penalty stiffness k_val (limits bonds to max_valence).
+    /// Values > max pair well depth make bonds quasi-exclusive.
     pub valence_stiffness: f64,
+    /// Transition width w for the smooth exclusive valence barrier (smaller = stricter).
+    #[serde(default = "default_valence_softness")]
+    pub valence_softness: f64,
     /// Medium-range Coulomb coupling constant k_e.
     pub elec_strength: f64,
     /// Partial charge transferred per unit bond order and electronegativity diff.
@@ -63,16 +67,21 @@ pub struct ForceConfig {
     pub elec_cutoff: f64,
 }
 
+fn default_valence_softness() -> f64 {
+    0.06
+}
+
 impl Default for ForceConfig {
     fn default() -> Self {
         Self {
             enable_bonds: true,
             enable_electrostatics: true,
-            repulsion_epsilon: 14.0,
-            bond_depth: 3.2,
-            bond_outer: 0.95,
-            valence_stiffness: 6.0,
-            elec_strength: 2.2,
+            repulsion_epsilon: 24.0,
+            bond_depth: 5.5,
+            bond_outer: 0.85,
+            valence_stiffness: 22.0,
+            valence_softness: default_valence_softness(),
+            elec_strength: 3.0,
             charge_transfer: 0.55,
             elec_softening: 0.65,
             elec_cutoff: 6.5,
@@ -191,7 +200,7 @@ impl SimConfig {
             dimension: 2,
             seed: 42,
             box_size: [36.0, 36.0, 36.0],
-            dt: 0.0025,
+            dt: 0.0020,
             initial_speed: 0.55,
             boundary: BoundaryMode::SoftWalls,
             wall: WallConfig {
@@ -204,7 +213,8 @@ impl SimConfig {
                 repulsion_epsilon: 24.0,
                 bond_depth: 5.5,
                 bond_outer: 0.85,
-                valence_stiffness: 16.0,
+                valence_stiffness: 22.0,
+                valence_softness: 0.06,
                 elec_strength: 3.0,
                 charge_transfer: 0.55,
                 elec_softening: 0.65,
@@ -358,6 +368,9 @@ impl SimConfig {
             "valence_stiffness" | "forces.valence_stiffness" => {
                 self.forces.valence_stiffness = parse_f64()?
             }
+            "valence_softness" | "forces.valence_softness" => {
+                self.forces.valence_softness = parse_f64()?
+            }
             "elec_strength" | "forces.elec_strength" => self.forces.elec_strength = parse_f64()?,
             "charge_transfer" | "forces.charge_transfer" => {
                 self.forces.charge_transfer = parse_f64()?
@@ -432,7 +445,7 @@ impl SimConfig {
          dimension (2|3), seed, dt, initial_speed, boundary (soft_walls|periodic), box (L|WxH|WxHxD)\n  \
          wall.epsilon, wall.cutoff\n  \
          enable_bonds, enable_electrostatics, repulsion_epsilon, bond_depth, bond_outer,\n  \
-         valence_stiffness, elec_strength, charge_transfer, elec_softening, elec_cutoff\n  \
+         valence_stiffness, valence_softness, elec_strength, charge_transfer, elec_softening, elec_cutoff\n  \
          species.<SYMBOL>.<count|mass|radius|valence|chi|name|color>\n\
          Species shorthand:\n  \
          --species N:count=24,mass=2.2,radius=0.44,valence=3,chi=0.72,color=#b088ff"
@@ -473,7 +486,7 @@ impl SimConfig {
         if self.forces.repulsion_epsilon < 0.0 || self.forces.bond_depth < 0.0 || self.forces.bond_outer <= 0.0 {
             return Err("invalid repulsion/bond parameters".into());
         }
-        if self.forces.valence_stiffness < 0.0 || self.forces.elec_softening <= 0.0 || self.forces.elec_cutoff <= 0.0 {
+        if self.forces.valence_stiffness < 0.0 || self.forces.valence_softness <= 0.0 || self.forces.elec_softening <= 0.0 || self.forces.elec_cutoff <= 0.0 {
             return Err("invalid valence/electrostatic parameters".into());
         }
         for (i, len) in self.box_size.iter().enumerate() {

@@ -4,7 +4,7 @@
 dimension = 2
 seed = 42
 box_size = [36.0, 36.0, 36.0]
-dt = 0.0025
+dt = 0.0020
 initial_speed = 0.55
 boundary = "soft_walls"
 
@@ -18,7 +18,8 @@ enable_electrostatics = true
 repulsion_epsilon = 24.0
 bond_depth = 5.5
 bond_outer = 0.85
-valence_stiffness = 16.0
+valence_stiffness = 22.0
+valence_softness = 0.06
 elec_strength = 3.0
 charge_transfer = 0.55
 elec_softening = 0.65

@@ -119,11 +119,44 @@ pub fn bare_pair_potential(
     v
 }
 
+/// Smooth C^inf quasi-exclusive valence over-coordination barrier:
+///
+///   V_val(C) = k_val * softplus(C - V_max, w)
+///
+/// Unlike a quadratic penalty (which has ZERO initial slope at C = V_max and lets
+/// atoms sneakily double-bond), the softplus ramp jumps smoothly over width `w`
+/// from slope ~0 (free slot) to slope ~k_val (> bond depth, blocking extra bonds
+/// unless an incoming collision displaces an existing bond partner).
+///
+/// Returns `(energy, dV_dC)`.
+#[inline]
+pub fn valence_barrier(coord: f64, max_valence: f64, k_val: f64, softness: f64) -> (f64, f64) {
+    if k_val <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let w = softness.max(0.01);
+    let x = coord - max_valence;
+    let u = x / w;
+    let (sp_e, sp_d) = if u > 24.0 {
+        (x, 1.0)
+    } else if u < -24.0 {
+        (0.0, 0.0)
+    } else {
+        let eu = u.exp();
+        (w * (1.0 + eu).ln(), 1.0 / (1.0 + (-u).exp()))
+    };
+    // Add a smooth quadratic reinforcement above max_valence so 3-body pileups cannot overwhelm the wall.
+    let over = x.max(0.0);
+    let energy = k_val * (sp_e + 1.5 * over * over);
+    let deriv = k_val * (sp_d + 3.0 * over);
+    (energy, deriv)
+}
+
 /// Effective pair potential seen by two atoms considering their *external*
 /// coordination (excluding this pair) and current partial charges.
 ///
-/// Shows visually how valence saturation raises the well floor and shrinks
-/// the escape energy required to break a bond!
+/// Shows visually how valence exclusivity flips a taken slot into a repulsive barrier
+/// or lowers the escape energy needed to break/swap a bond!
 pub fn effective_pair_potential(
     forces: &ForceConfig,
     a: &SpeciesConfig,
@@ -143,14 +176,14 @@ pub fn effective_pair_potential(
         let (bo, _) = bond_order(r, sigma, forces.bond_outer);
         v -= d_ij * bo;
 
-        // Incremental over-coordination energy change caused by adding this bond order `bo`.
+        // Incremental smooth-exclusive valence barrier change caused by adding bond order `bo`.
         let k = forces.valence_stiffness;
-        let over_a_with = (ext_coord_a + bo - a.max_valence).max(0.0);
-        let over_a_without = (ext_coord_a - a.max_valence).max(0.0);
-        let over_b_with = (ext_coord_b + bo - b.max_valence).max(0.0);
-        let over_b_without = (ext_coord_b - b.max_valence).max(0.0);
-        v += 0.5 * k * (over_a_with * over_a_with - over_a_without * over_a_without);
-        v += 0.5 * k * (over_b_with * over_b_with - over_b_without * over_b_without);
+        let w = forces.valence_softness;
+        let (va_with, _) = valence_barrier(ext_coord_a + bo, a.max_valence, k, w);
+        let (va_without, _) = valence_barrier(ext_coord_a, a.max_valence, k, w);
+        let (vb_with, _) = valence_barrier(ext_coord_b + bo, b.max_valence, k, w);
+        let (vb_without, _) = valence_barrier(ext_coord_b, b.max_valence, k, w);
+        v += (va_with - va_without) + (vb_with - vb_without);
     }
 
     if forces.enable_electrostatics {

@@ -2,6 +2,7 @@ use crate::cell_list::CellList;
 use crate::config::{BoundaryMode, SimConfig};
 use crate::force::{
     bond_order, elec_kernel, pair_sigma, pair_well_depth, soft_repulsion_scalar, soft_wall_1d,
+    valence_barrier,
 };
 use crate::molecules::{compute_census, MoleculeCensus, UnionFind};
 use crate::rng::Rng;
@@ -373,16 +374,15 @@ impl Simulation {
             }
         }
 
-        // Compute valence over-coordination energy and derivative phi_i = dV_val/dC_i.
+        // Compute smooth-exclusive valence barrier energy and derivative phi_i = dV_val/dC_i.
         if forces.enable_bonds && forces.valence_stiffness > 0.0 {
             let k_val = forces.valence_stiffness;
+            let w_val = forces.valence_softness;
             for (i, p) in self.particles.iter().enumerate() {
                 let max_v = species[p.species_idx].max_valence;
-                let over = (p.coordination - max_v).max(0.0);
-                if over > 0.0 {
-                    pe_val += 0.5 * k_val * over * over;
-                    self.phi_scratch[i] = k_val * over;
-                }
+                let (e_val, phi) = valence_barrier(p.coordination, max_v, k_val, w_val);
+                pe_val += e_val;
+                self.phi_scratch[i] = phi;
             }
         }
 
@@ -873,5 +873,34 @@ mod tests {
 
         assert!(max_e < 1e-4, "energy drift too high: {max_e:e}");
         assert!(max_p < 1e-11, "momentum drift too high: {max_p:e}");
+    }
+
+    #[test]
+    fn quasi_exclusive_valence_prevents_multi_bonded_hydrogen() {
+        let cfg = SimConfig::organic_soup();
+        let mut sim = Simulation::new(cfg).unwrap();
+        sim.thermostat_temp = Some(0.45);
+        sim.step_n(4_000);
+
+        let mut max_h_coord = 0.0_f64;
+        let mut max_o_coord = 0.0_f64;
+        let mut max_n_coord = 0.0_f64;
+        let mut max_c_coord = 0.0_f64;
+        for p in &sim.particles {
+            match sim.config.species[p.species_idx].symbol.as_str() {
+                "H" => max_h_coord = max_h_coord.max(p.coordination),
+                "O" => max_o_coord = max_o_coord.max(p.coordination),
+                "N" => max_n_coord = max_n_coord.max(p.coordination),
+                "C" => max_c_coord = max_c_coord.max(p.coordination),
+                _ => {}
+            }
+        }
+        eprintln!(
+            "max coordination: H={max_h_coord:.3}/1  O={max_o_coord:.3}/2  N={max_n_coord:.3}/3  C={max_c_coord:.3}/4"
+        );
+        assert!(max_h_coord < 1.30, "H exceeded limit: {max_h_coord:.3}");
+        assert!(max_o_coord < 2.35, "O exceeded limit: {max_o_coord:.3}");
+        assert!(max_n_coord < 3.35, "N exceeded limit: {max_n_coord:.3}");
+        assert!(max_c_coord < 4.35, "C exceeded limit: {max_c_coord:.3}");
     }
 }

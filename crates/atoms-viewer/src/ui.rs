@@ -334,7 +334,14 @@ pub fn build_ui(
                             .add(egui::Slider::new(&mut sim.config.forces.bond_outer, 0.3..=2.0).text("Bond range"))
                             .changed();
                         changed |= ui
-                            .add(egui::Slider::new(&mut sim.config.forces.valence_stiffness, 0.0..=20.0).text("Valence k"))
+                            .add(egui::Slider::new(&mut sim.config.forces.valence_stiffness, 0.0..=30.0).text("Valence k"))
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut sim.config.forces.valence_softness, 0.03..=0.40)
+                                    .text("Exclusivity w"),
+                            )
+                            .on_hover_text("Smaller w = stricter exclusive bonds (S_N2 swaps only)")
                             .changed();
                         changed |= ui
                             .add(egui::Slider::new(&mut sim.config.forces.elec_strength, 0.0..=8.0).text("Coulomb k_e"))

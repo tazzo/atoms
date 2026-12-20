@@ -1,0 +1,22 @@
+# Default configuration for Prototype 1 (2D repulsion-only particles)
+
+dimension = 2
+seed = 42
+particle_count = 64
+box_size = [20.0, 20.0, 20.0]
+dt = 0.005
+initial_speed = 2.0
+mass = 1.0
+
+# Boundaries: "soft_walls" or "periodic"
+boundary = "soft_walls"
+
+# Smooth soft-sphere repulsion: V(r) = epsilon * (1 - r / cutoff)^4 for r < cutoff
+[repulsion]
+epsilon = 8.0
+cutoff = 1.6
+
+# Smooth wall repulsion (used when boundary = "soft_walls")
+[wall]
+epsilon = 12.0
+cutoff = 1.0

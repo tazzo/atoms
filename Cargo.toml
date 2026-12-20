@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/tazzo/atoms"
@@ -19,6 +19,10 @@ bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 wgpu = "24"
 winit = "0.30"
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = "0.31"
+png = "0.17"
 atoms-core = { path = "crates/atoms-core" }
 
 [profile.release]

@@ -13,20 +13,15 @@ pub enum BoundaryMode {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RepulsionConfig {
-    /// Potential strength epsilon (energy units).
-    pub epsilon: f64,
-    /// Interaction cutoff distance r_c (length units).
-    pub cutoff: f64,
-}
-
-impl Default for RepulsionConfig {
-    fn default() -> Self {
-        Self {
-            epsilon: 8.0,
-            cutoff: 1.6,
-        }
-    }
+pub struct SpeciesConfig {
+    pub symbol: String,
+    pub name: String,
+    pub mass: f64,
+    pub radius: f64,
+    pub max_valence: f64,
+    pub electronegativity: f64,
+    pub color: [f32; 3],
+    pub count: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -40,9 +35,64 @@ pub struct WallConfig {
 impl Default for WallConfig {
     fn default() -> Self {
         Self {
-            epsilon: 12.0,
-            cutoff: 1.0,
+            epsilon: 16.0,
+            cutoff: 1.1,
         }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForceConfig {
+    pub enable_bonds: bool,
+    pub enable_electrostatics: bool,
+    /// Short-range core repulsion strength epsilon_rep.
+    pub repulsion_epsilon: f64,
+    /// Base covalent well depth D_e (energy stored per full bond).
+    pub bond_depth: f64,
+    /// Extra distance beyond (r_i + r_j) where bond order decays smoothly to 0.
+    pub bond_outer: f64,
+    /// Over-coordination penalty stiffness k_val (limits bonds to max_valence).
+    pub valence_stiffness: f64,
+    /// Medium-range Coulomb coupling constant k_e.
+    pub elec_strength: f64,
+    /// Partial charge transferred per unit bond order and electronegativity diff.
+    pub charge_transfer: f64,
+    /// Softening radius a in 1 / sqrt(r^2 + a^2).
+    pub elec_softening: f64,
+    /// Smooth cutoff radius for medium-range electrostatics.
+    pub elec_cutoff: f64,
+}
+
+impl Default for ForceConfig {
+    fn default() -> Self {
+        Self {
+            enable_bonds: true,
+            enable_electrostatics: true,
+            repulsion_epsilon: 14.0,
+            bond_depth: 3.2,
+            bond_outer: 0.95,
+            valence_stiffness: 6.0,
+            elec_strength: 2.2,
+            charge_transfer: 0.55,
+            elec_softening: 0.65,
+            elec_cutoff: 6.5,
+        }
+    }
+}
+
+impl ForceConfig {
+    /// Maximum interaction cutoff needed by the neighbor cell list.
+    pub fn max_cutoff(&self, max_radius: f64) -> f64 {
+        let bond_cut = 2.0 * max_radius + self.bond_outer;
+        let rep_cut = 2.0 * max_radius;
+        let mut rc = rep_cut;
+        if self.enable_bonds {
+            rc = rc.max(bond_cut);
+        }
+        if self.enable_electrostatics {
+            rc = rc.max(self.elec_cutoff);
+        }
+        rc
     }
 }
 
@@ -51,37 +101,145 @@ pub struct SimConfig {
     /// 2 for 2D mode (z fixed at 0), 3 for 3D mode.
     pub dimension: u8,
     pub seed: u64,
-    pub particle_count: usize,
     /// Domain extent [Lx, Ly, Lz]. In 2D mode Lz is ignored.
     pub box_size: [f64; 3],
     pub dt: f64,
     pub initial_speed: f64,
-    pub mass: f64,
     pub boundary: BoundaryMode,
     #[serde(default)]
-    pub repulsion: RepulsionConfig,
-    #[serde(default)]
     pub wall: WallConfig,
+    #[serde(default)]
+    pub forces: ForceConfig,
+    pub species: Vec<SpeciesConfig>,
 }
 
 impl Default for SimConfig {
     fn default() -> Self {
-        Self {
-            dimension: 2,
-            seed: 42,
-            particle_count: 64,
-            box_size: [20.0, 20.0, 20.0],
-            dt: 0.005,
-            initial_speed: 2.0,
-            mass: 1.0,
-            boundary: BoundaryMode::SoftWalls,
-            repulsion: RepulsionConfig::default(),
-            wall: WallConfig::default(),
-        }
+        Self::organic_soup()
     }
 }
 
 impl SimConfig {
+    /// Prototype 1 baseline: 100 identical atoms with smooth repulsion only.
+    pub fn repulsion_only() -> Self {
+        Self {
+            dimension: 2,
+            seed: 42,
+            box_size: [28.0, 28.0, 28.0],
+            dt: 0.004,
+            initial_speed: 2.0,
+            boundary: BoundaryMode::SoftWalls,
+            wall: WallConfig::default(),
+            forces: ForceConfig {
+                enable_bonds: false,
+                enable_electrostatics: false,
+                repulsion_epsilon: 12.0,
+                ..ForceConfig::default()
+            },
+            species: vec![SpeciesConfig {
+                symbol: "A".into(),
+                name: "Neutral sphere".into(),
+                mass: 1.0,
+                radius: 0.50,
+                max_valence: 0.0,
+                electronegativity: 0.5,
+                color: [0.42, 0.72, 0.96],
+                count: 100,
+            }],
+        }
+    }
+
+    /// Two-species bonding sandbox (H-like 1-bond + O-like 2-bond).
+    pub fn simple_bonding() -> Self {
+        Self {
+            dimension: 2,
+            seed: 7,
+            box_size: [30.0, 30.0, 30.0],
+            dt: 0.004,
+            initial_speed: 1.5,
+            boundary: BoundaryMode::SoftWalls,
+            wall: WallConfig::default(),
+            forces: ForceConfig::default(),
+            species: vec![
+                SpeciesConfig {
+                    symbol: "H".into(),
+                    name: "Donor (1-bond)".into(),
+                    mass: 1.0,
+                    radius: 0.38,
+                    max_valence: 1.0,
+                    electronegativity: 0.2,
+                    color: [0.68, 0.88, 0.98],
+                    count: 90,
+                },
+                SpeciesConfig {
+                    symbol: "O".into(),
+                    name: "Acceptor (2-bond)".into(),
+                    mass: 2.4,
+                    radius: 0.46,
+                    max_valence: 2.0,
+                    electronegativity: 0.85,
+                    color: [0.95, 0.38, 0.34],
+                    count: 50,
+                },
+            ],
+        }
+    }
+
+    /// Three-species chemistry soup (H=1, O=2, C=4).
+    pub fn organic_soup() -> Self {
+        Self {
+            dimension: 2,
+            seed: 42,
+            box_size: [34.0, 34.0, 34.0],
+            dt: 0.004,
+            initial_speed: 1.6,
+            boundary: BoundaryMode::SoftWalls,
+            wall: WallConfig::default(),
+            forces: ForceConfig::default(),
+            species: vec![
+                SpeciesConfig {
+                    symbol: "H".into(),
+                    name: "Donor (1-bond)".into(),
+                    mass: 1.0,
+                    radius: 0.38,
+                    max_valence: 1.0,
+                    electronegativity: 0.2,
+                    color: [0.68, 0.88, 0.98],
+                    count: 80,
+                },
+                SpeciesConfig {
+                    symbol: "O".into(),
+                    name: "Acceptor (2-bond)".into(),
+                    mass: 2.4,
+                    radius: 0.46,
+                    max_valence: 2.0,
+                    electronegativity: 0.85,
+                    color: [0.95, 0.38, 0.34],
+                    count: 40,
+                },
+                SpeciesConfig {
+                    symbol: "C".into(),
+                    name: "Builder (4-bond)".into(),
+                    mass: 2.0,
+                    radius: 0.48,
+                    max_valence: 4.0,
+                    electronegativity: 0.5,
+                    color: [0.34, 0.82, 0.62],
+                    count: 40,
+                },
+            ],
+        }
+    }
+
+    pub fn from_preset(name: &str) -> Option<Self> {
+        match name {
+            "repulsion" | "repulsion_only" => Some(Self::repulsion_only()),
+            "simple" | "simple_bonding" => Some(Self::simple_bonding()),
+            "organic" | "organic_soup" => Some(Self::organic_soup()),
+            _ => None,
+        }
+    }
+
     pub fn from_toml_file(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
         let text = fs::read_to_string(path)?;
         let cfg: Self = toml::from_str(&text)?;
@@ -89,21 +247,210 @@ impl SimConfig {
         Ok(cfg)
     }
 
+    pub fn to_toml_string(&self) -> Result<String, toml::ser::Error> {
+        toml::to_string_pretty(self)
+    }
+
+    pub fn write_toml_file(&self, path: impl AsRef<Path>) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(path, self.to_toml_string()?)?;
+        Ok(())
+    }
+
+    /// Agent-friendly `--set key=value` override helper shared across CLI and Viewer.
+    pub fn apply_set(&mut self, kv: &str) -> Result<(), String> {
+        let (raw_key, val) = kv
+            .split_once('=')
+            .ok_or_else(|| format!("expected key=value, got '{kv}'"))?;
+        let key = raw_key.trim();
+        let val = val.trim();
+
+        let parse_f64 = || val.parse::<f64>().map_err(|_| format!("invalid float for '{key}': '{val}'"));
+        let parse_bool = || match val.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(format!("invalid bool for '{key}': '{val}'")),
+        };
+
+        if let Some(rest) = key.strip_prefix("species.") {
+            let (sym, field) = rest
+                .split_once('.')
+                .ok_or_else(|| format!("expected species.<SYMBOL>.<field>, got '{key}'"))?;
+            return self.apply_species_spec(&format!("{sym}:{field}={val}"));
+        }
+
+        match key {
+            "dimension" | "dim" => {
+                self.dimension = val.parse::<u8>().map_err(|_| format!("invalid dimension: '{val}'"))?;
+            }
+            "seed" => {
+                self.seed = val.parse::<u64>().map_err(|_| format!("invalid seed: '{val}'"))?;
+            }
+            "dt" => self.dt = parse_f64()?,
+            "initial_speed" | "speed" => self.initial_speed = parse_f64()?,
+            "boundary" => {
+                self.boundary = match val {
+                    "soft_walls" | "walls" => BoundaryMode::SoftWalls,
+                    "periodic" | "torus" => BoundaryMode::Periodic,
+                    _ => return Err(format!("invalid boundary '{val}' (use soft_walls|periodic)")),
+                };
+            }
+            "box" | "box_size" => {
+                let parts: Vec<&str> = val.split(['x', ',']).collect();
+                match parts.as_slice() {
+                    [s] => {
+                        let v: f64 = s.parse().map_err(|_| format!("invalid box size: '{val}'"))?;
+                        self.box_size = [v, v, v];
+                    }
+                    [x, y] => {
+                        let vx: f64 = x.parse().map_err(|_| format!("invalid box x: '{val}'"))?;
+                        let vy: f64 = y.parse().map_err(|_| format!("invalid box y: '{val}'"))?;
+                        self.box_size = [vx, vy, vx.max(vy)];
+                    }
+                    [x, y, z] => {
+                        let vx: f64 = x.parse().map_err(|_| format!("invalid box x: '{val}'"))?;
+                        let vy: f64 = y.parse().map_err(|_| format!("invalid box y: '{val}'"))?;
+                        let vz: f64 = z.parse().map_err(|_| format!("invalid box z: '{val}'"))?;
+                        self.box_size = [vx, vy, vz];
+                    }
+                    _ => return Err(format!("invalid box format '{val}' (use L, WxH, or WxHxD)")),
+                }
+            }
+            "wall.epsilon" | "wall_epsilon" => self.wall.epsilon = parse_f64()?,
+            "wall.cutoff" | "wall_cutoff" => self.wall.cutoff = parse_f64()?,
+            "enable_bonds" | "forces.enable_bonds" => self.forces.enable_bonds = parse_bool()?,
+            "enable_electrostatics" | "forces.enable_electrostatics" => {
+                self.forces.enable_electrostatics = parse_bool()?
+            }
+            "repulsion_epsilon" | "forces.repulsion_epsilon" => {
+                self.forces.repulsion_epsilon = parse_f64()?
+            }
+            "bond_depth" | "forces.bond_depth" => self.forces.bond_depth = parse_f64()?,
+            "bond_outer" | "forces.bond_outer" => self.forces.bond_outer = parse_f64()?,
+            "valence_stiffness" | "forces.valence_stiffness" => {
+                self.forces.valence_stiffness = parse_f64()?
+            }
+            "elec_strength" | "forces.elec_strength" => self.forces.elec_strength = parse_f64()?,
+            "charge_transfer" | "forces.charge_transfer" => {
+                self.forces.charge_transfer = parse_f64()?
+            }
+            "elec_softening" | "forces.elec_softening" => self.forces.elec_softening = parse_f64()?,
+            "elec_cutoff" | "forces.elec_cutoff" => self.forces.elec_cutoff = parse_f64()?,
+            _ => return Err(format!("unknown config key '{key}' (run with --list-keys)")),
+        }
+        Ok(())
+    }
+
+    /// Agent-friendly `--species SYMBOL:count=...,mass=...,radius=...,valence=...,chi=...,color=#rrggbb`.
+    /// Updates an existing species with matching symbol, or appends a new one.
+    pub fn apply_species_spec(&mut self, spec: &str) -> Result<(), String> {
+        let (sym_raw, fields_str) = spec
+            .split_once(':')
+            .ok_or_else(|| format!("expected SYMBOL:k=v,..., got '{spec}'"))?;
+        let sym = sym_raw.trim();
+        if sym.is_empty() {
+            return Err("species symbol cannot be empty".into());
+        }
+
+        let pos = self.species.iter().position(|s| s.symbol == sym);
+        let idx = match pos {
+            Some(i) => i,
+            None => {
+                self.species.push(SpeciesConfig {
+                    symbol: sym.to_string(),
+                    name: format!("Custom ({sym})"),
+                    mass: 1.5,
+                    radius: 0.42,
+                    max_valence: 2.0,
+                    electronegativity: 0.5,
+                    color: [0.76, 0.56, 0.96],
+                    count: 20,
+                });
+                self.species.len() - 1
+            }
+        };
+
+        let sp = &mut self.species[idx];
+        for pair in fields_str.split(',') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair
+                .split_once('=')
+                .ok_or_else(|| format!("expected k=v in species spec '{spec}', got '{pair}'"))?;
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "count" => sp.count = v.parse().map_err(|_| format!("invalid count '{v}'"))?,
+                "mass" => sp.mass = v.parse().map_err(|_| format!("invalid mass '{v}'"))?,
+                "radius" => sp.radius = v.parse().map_err(|_| format!("invalid radius '{v}'"))?,
+                "valence" | "max_valence" => {
+                    sp.max_valence = v.parse().map_err(|_| format!("invalid valence '{v}'"))?
+                }
+                "chi" | "electronegativity" => {
+                    sp.electronegativity = v.parse().map_err(|_| format!("invalid chi '{v}'"))?
+                }
+                "name" => sp.name = v.to_string(),
+                "color" => sp.color = parse_hex_color(v)?,
+                _ => return Err(format!("unknown species field '{k}'")),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn settable_keys_help() -> &'static str {
+        "Settable keys for --set key=value:\n  \
+         dimension (2|3), seed, dt, initial_speed, boundary (soft_walls|periodic), box (L|WxH|WxHxD)\n  \
+         wall.epsilon, wall.cutoff\n  \
+         enable_bonds, enable_electrostatics, repulsion_epsilon, bond_depth, bond_outer,\n  \
+         valence_stiffness, elec_strength, charge_transfer, elec_softening, elec_cutoff\n  \
+         species.<SYMBOL>.<count|mass|radius|valence|chi|name|color>\n\
+         Species shorthand:\n  \
+         --species N:count=24,mass=2.2,radius=0.44,valence=3,chi=0.72,color=#b088ff"
+    }
+
+    pub fn total_particles(&self) -> usize {
+        self.species.iter().map(|s| s.count).sum()
+    }
+
+    pub fn max_radius(&self) -> f64 {
+        self.species
+            .iter()
+            .map(|s| s.radius)
+            .fold(0.2_f64, f64::max)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.dimension != 2 && self.dimension != 3 {
             return Err(format!("dimension must be 2 or 3, got {}", self.dimension));
         }
-        if self.particle_count == 0 {
-            return Err("particle_count must be > 0".into());
+        if self.species.is_empty() || self.total_particles() == 0 {
+            return Err("must define at least one species with count > 0".into());
+        }
+        for s in &self.species {
+            if s.mass <= 0.0 || !s.mass.is_finite() {
+                return Err(format!("species '{}' mass must be positive", s.symbol));
+            }
+            if s.radius <= 0.0 || !s.radius.is_finite() {
+                return Err(format!("species '{}' radius must be positive", s.symbol));
+            }
+            if s.max_valence < 0.0 || !s.max_valence.is_finite() {
+                return Err(format!("species '{}' max_valence must be >= 0", s.symbol));
+            }
         }
         if self.dt <= 0.0 || !self.dt.is_finite() {
             return Err("dt must be positive and finite".into());
         }
-        if self.mass <= 0.0 || !self.mass.is_finite() {
-            return Err("mass must be positive and finite".into());
+        if self.forces.repulsion_epsilon < 0.0 || self.forces.bond_depth < 0.0 || self.forces.bond_outer <= 0.0 {
+            return Err("invalid repulsion/bond parameters".into());
         }
-        if self.repulsion.cutoff <= 0.0 || self.repulsion.epsilon < 0.0 {
-            return Err("repulsion cutoff must be > 0 and epsilon >= 0".into());
+        if self.forces.valence_stiffness < 0.0 || self.forces.elec_softening <= 0.0 || self.forces.elec_cutoff <= 0.0 {
+            return Err("invalid valence/electrostatic parameters".into());
         }
         for (i, len) in self.box_size.iter().enumerate() {
             if self.dimension == 2 && i == 2 {
@@ -126,4 +473,15 @@ impl SimConfig {
         }
         Ok(())
     }
+}
+
+fn parse_hex_color(s: &str) -> Result<[f32; 3], String> {
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if hex.len() != 6 {
+        return Err(format!("color must be #RRGGBB, got '{s}'"));
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| format!("invalid hex color '{s}'"))?;
+    let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| format!("invalid hex color '{s}'"))?;
+    let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| format!("invalid hex color '{s}'"))?;
+    Ok([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0])
 }

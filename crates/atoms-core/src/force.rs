@@ -1,37 +1,170 @@
-use crate::vec::Vec3;
+use crate::config::{ForceConfig, SpeciesConfig};
 
-/// Smooth C^2-continuous repulsive soft-sphere potential:
+/// Quintic smootherstep switching function going smoothly from 1 (t=0) to 0 (t=1)
+/// with vanishing first and second derivatives at both endpoints (C^2 continuous).
 ///
-///   V(r) = epsilon * (1 - r / cutoff)^4     for r < cutoff
-///   V(r) = 0                                for r >= cutoff
-///
-/// Its force magnitude is:
-///
-///   F(r) = -dV/dr = 4 * epsilon / cutoff * (1 - r / cutoff)^3
-///
-/// Because V, V', and V'' all vanish continuously at r = cutoff,
-/// Velocity Verlet preserves total energy accurately with no cutoff impulses.
+/// Returns `(S(t), dS/dt)`.
 #[inline]
-pub fn soft_repulsion(delta: Vec3, epsilon: f64, cutoff: f64) -> (f64, Vec3) {
-    let r_sq = delta.norm_sq();
-    let rc_sq = cutoff * cutoff;
-    if r_sq >= rc_sq || r_sq == 0.0 {
-        return (0.0, Vec3::ZERO);
+pub fn smootherstep_down(t: f64) -> (f64, f64) {
+    if t <= 0.0 {
+        return (1.0, 0.0);
+    }
+    if t >= 1.0 {
+        return (0.0, 0.0);
+    }
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let s = 1.0 - 10.0 * t3 + 15.0 * t3 * t - 6.0 * t3 * t2;
+    let ds = -30.0 * t2 + 60.0 * t3 - 30.0 * t3 * t;
+    (s, ds)
+}
+
+/// Combined core contact distance sigma_ij = r_i + r_j.
+#[inline]
+pub fn pair_sigma(a: &SpeciesConfig, b: &SpeciesConfig) -> f64 {
+    a.radius + b.radius
+}
+
+/// Pair covalent well depth D_ij.
+///
+/// Even identical electronegative atoms (e.g. O-O) get a real stabilizing well
+/// (`bond_depth`), while polar pairs receive a mild extra stabilization proportional
+/// to their electronegativity difference.
+#[inline]
+pub fn pair_well_depth(forces: &ForceConfig, a: &SpeciesConfig, b: &SpeciesConfig) -> f64 {
+    if !forces.enable_bonds {
+        return 0.0;
+    }
+    let chi_diff = (a.electronegativity - b.electronegativity).abs();
+    forces.bond_depth * (1.0 + 0.45 * chi_diff)
+}
+
+/// Pair bond-order outer cutoff r_b = sigma_ij + bond_outer.
+#[inline]
+pub fn pair_bond_cutoff(forces: &ForceConfig, a: &SpeciesConfig, b: &SpeciesConfig) -> f64 {
+    pair_sigma(a, b) + forces.bond_outer
+}
+
+/// Smooth soft-sphere repulsion:
+///
+///   V_rep(r) = epsilon_rep * (1 - r / sigma)^4   for r < sigma
+///
+/// Returns `(potential, dV_dr)`. Note force on i from j is `-dV_dr * (r_i - r_j) / r`.
+#[inline]
+pub fn soft_repulsion_scalar(r: f64, epsilon: f64, sigma: f64) -> (f64, f64) {
+    if r >= sigma || sigma <= 0.0 || epsilon == 0.0 {
+        return (0.0, 0.0);
+    }
+    let s = 1.0 - r / sigma;
+    let s2 = s * s;
+    let v = epsilon * s2 * s2;
+    let dv_dr = -(4.0 * epsilon / sigma) * s2 * s;
+    (v, dv_dr)
+}
+
+/// Continuous bond-order function b_ij(r) in [0, 1].
+/// Equals 1 for r <= sigma and drops smoothly (C^2) to 0 at r = sigma + bond_outer.
+///
+/// Returns `(b, db_dr)`.
+#[inline]
+pub fn bond_order(r: f64, sigma: f64, outer: f64) -> (f64, f64) {
+    if outer <= 0.0 || r >= sigma + outer {
+        return (0.0, 0.0);
+    }
+    if r <= sigma {
+        return (1.0, 0.0);
+    }
+    let t = (r - sigma) / outer;
+    let (s, ds_dt) = smootherstep_down(t);
+    (s, ds_dt / outer)
+}
+
+/// Smoothly cut-off softened Coulomb kernel:
+///
+///   g(r) = k_e * S(r / elec_cutoff) / sqrt(r^2 + a^2)
+///
+/// Returns `(g(r), dg_dr)`.
+#[inline]
+pub fn elec_kernel(r: f64, k_e: f64, softening: f64, cutoff: f64) -> (f64, f64) {
+    if k_e == 0.0 || r >= cutoff {
+        return (0.0, 0.0);
+    }
+    let denom_sq = r * r + softening * softening;
+    let denom = denom_sq.sqrt();
+    let inv_denom = 1.0 / denom;
+    let (sw, dsw_dt) = smootherstep_down(r / cutoff);
+    let dsw_dr = dsw_dt / cutoff;
+
+    let g = k_e * sw * inv_denom;
+    let dg_dr = k_e * (dsw_dr * inv_denom - sw * r * inv_denom / denom_sq);
+    (g, dg_dr)
+}
+
+/// Bare pair potential V_bare(r) = V_rep(r) - D_ij * b_ij(r).
+/// Used for plotting the textbook potential well curve.
+pub fn bare_pair_potential(
+    forces: &ForceConfig,
+    a: &SpeciesConfig,
+    b: &SpeciesConfig,
+    r: f64,
+) -> f64 {
+    let sigma = pair_sigma(a, b);
+    let (v_rep, _) = soft_repulsion_scalar(r, forces.repulsion_epsilon, sigma);
+    let mut v = v_rep;
+    if forces.enable_bonds {
+        let d_ij = pair_well_depth(forces, a, b);
+        let (bo, _) = bond_order(r, sigma, forces.bond_outer);
+        v -= d_ij * bo;
+    }
+    v
+}
+
+/// Effective pair potential seen by two atoms considering their *external*
+/// coordination (excluding this pair) and current partial charges.
+///
+/// Shows visually how valence saturation raises the well floor and shrinks
+/// the escape energy required to break a bond!
+pub fn effective_pair_potential(
+    forces: &ForceConfig,
+    a: &SpeciesConfig,
+    b: &SpeciesConfig,
+    ext_coord_a: f64,
+    ext_coord_b: f64,
+    charge_a: f64,
+    charge_b: f64,
+    r: f64,
+) -> f64 {
+    let sigma = pair_sigma(a, b);
+    let (v_rep, _) = soft_repulsion_scalar(r, forces.repulsion_epsilon, sigma);
+    let mut v = v_rep;
+
+    if forces.enable_bonds {
+        let d_ij = pair_well_depth(forces, a, b);
+        let (bo, _) = bond_order(r, sigma, forces.bond_outer);
+        v -= d_ij * bo;
+
+        // Incremental over-coordination energy change caused by adding this bond order `bo`.
+        let k = forces.valence_stiffness;
+        let over_a_with = (ext_coord_a + bo - a.max_valence).max(0.0);
+        let over_a_without = (ext_coord_a - a.max_valence).max(0.0);
+        let over_b_with = (ext_coord_b + bo - b.max_valence).max(0.0);
+        let over_b_without = (ext_coord_b - b.max_valence).max(0.0);
+        v += 0.5 * k * (over_a_with * over_a_with - over_a_without * over_a_without);
+        v += 0.5 * k * (over_b_with * over_b_with - over_b_without * over_b_without);
     }
 
-    let r = r_sq.sqrt();
-    let s = 1.0 - r / cutoff;
-    let s2 = s * s;
-    let potential = epsilon * s2 * s2;
-    let force_mag = (4.0 * epsilon / cutoff) * s2 * s;
-    let force = delta * (force_mag / r);
-    (potential, force)
+    if forces.enable_electrostatics {
+        let (g, _) = elec_kernel(r, forces.elec_strength, forces.elec_softening, forces.elec_cutoff);
+        v += charge_a * charge_b * g;
+    }
+
+    v
 }
 
 /// Smooth 1D wall repulsion pushing toward +direction when `dist < cutoff`.
 #[inline]
 pub fn soft_wall_1d(dist: f64, epsilon: f64, cutoff: f64) -> (f64, f64) {
-    if dist >= cutoff {
+    if dist >= cutoff || epsilon == 0.0 {
         return (0.0, 0.0);
     }
     let clamped = dist.max(0.0);
@@ -39,7 +172,6 @@ pub fn soft_wall_1d(dist: f64, epsilon: f64, cutoff: f64) -> (f64, f64) {
     let s2 = s * s;
     let potential = epsilon * s2 * s2;
     let force = (4.0 * epsilon / cutoff) * s2 * s;
-    // Below 0, add a smooth linear continuation so escaped atoms are pulled back consistently.
     if dist < 0.0 {
         let extra = -dist;
         let k = 4.0 * epsilon / cutoff;

@@ -1,4 +1,5 @@
 /target
+/screenshots
 Cargo.lock
 *.csv
 *.log

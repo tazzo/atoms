@@ -1,7 +1,24 @@
+use crate::cell_list::CellList;
 use crate::config::{BoundaryMode, SimConfig};
-use crate::force::{soft_repulsion, soft_wall_1d};
+use crate::force::{
+    bond_order, elec_kernel, pair_sigma, pair_well_depth, soft_repulsion_scalar, soft_wall_1d,
+};
+use crate::molecules::{compute_census, MoleculeCensus, UnionFind};
 use crate::rng::Rng;
 use crate::vec::Vec3;
+
+/// Active bond entry used for rendering, diagnostics, and atom inspection.
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveBond {
+    pub i: usize,
+    pub j: usize,
+    pub distance: f64,
+    pub order: f64,
+    /// Energy contribution of the bond-order well (-D_ij * b_ij).
+    pub bond_energy: f64,
+    /// Minimum-image vector from j to i.
+    pub delta: Vec3,
+}
 
 #[derive(Clone, Debug)]
 pub struct Particle {
@@ -9,66 +26,146 @@ pub struct Particle {
     pub vel: Vec3,
     pub acc: Vec3,
     pub mass: f64,
+    pub radius: f64,
+    pub species_idx: usize,
+    /// Current total coordination C_i = sum_j b_ij(r_ij).
+    pub coordination: f64,
+    /// Current dynamic partial charge q_i induced by electronegativity differences.
+    pub charge: f64,
+    /// Current electrostatic potential psi_i felt from all neighbors.
+    pub elec_potential: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EnergyBreakdown {
+    pub kinetic: f64,
+    pub repulsion: f64,
+    pub bond: f64,
+    pub valence: f64,
+    pub electrostatic: f64,
+    pub wall: f64,
+}
+
+impl EnergyBreakdown {
+    pub fn total(&self) -> f64 {
+        self.kinetic + self.repulsion + self.bond + self.valence + self.electrostatic + self.wall
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Diagnostics {
     pub step: u64,
     pub time: f64,
-    pub kinetic_energy: f64,
-    pub potential_energy: f64,
-    pub total_energy: f64,
+    pub energy: EnergyBreakdown,
     pub initial_energy: f64,
     pub energy_drift_rel: f64,
     pub momentum: Vec3,
     pub initial_momentum: Vec3,
     pub momentum_drift: f64,
     pub max_speed: f64,
+    pub bond_count: usize,
+    pub molecules: MoleculeCensus,
+}
+
+struct PairCache {
+    i: usize,
+    j: usize,
+    r: f64,
+    delta: Vec3,
+    bo: f64,
+    dbo_dr: f64,
+    g_elec: f64,
+    dg_elec_dr: f64,
 }
 
 pub struct Simulation {
     pub config: SimConfig,
     pub particles: Vec<Particle>,
+    pub bonds: Vec<ActiveBond>,
     pub step_count: u64,
     pub time: f64,
-    potential_energy: f64,
+    pub energy: EnergyBreakdown,
     initial_energy: f64,
     initial_momentum: Vec3,
+    cell_list: CellList,
+    uf: UnionFind,
+    pos_scratch: Vec<[f64; 3]>,
+    pairs_scratch: Vec<PairCache>,
+    phi_scratch: Vec<f64>,
+    use_cell_list: bool,
 }
 
 impl Simulation {
     pub fn new(config: SimConfig) -> Result<Self, String> {
         config.validate()?;
         let mut rng = Rng::new(config.seed);
-        let particles = spawn_lattice_particles(&config, &mut rng);
+        let particles = spawn_particles(&config, &mut rng);
+        let n = particles.len();
 
         let mut sim = Self {
             config,
             particles,
+            bonds: Vec::new(),
             step_count: 0,
             time: 0.0,
-            potential_energy: 0.0,
+            energy: EnergyBreakdown::default(),
             initial_energy: 0.0,
             initial_momentum: Vec3::ZERO,
+            cell_list: CellList::new(),
+            uf: UnionFind::new(n),
+            pos_scratch: Vec::with_capacity(n),
+            pairs_scratch: Vec::with_capacity(n * 8),
+            phi_scratch: vec![0.0; n],
+            use_cell_list: true,
         };
 
         sim.compute_forces();
-        sim.initial_energy = sim.kinetic_energy() + sim.potential_energy;
-        sim.initial_momentum = sim.total_momentum();
+        sim.rebaseline();
         Ok(sim)
     }
 
     pub fn reset(&mut self) {
         let mut rng = Rng::new(self.config.seed);
-        self.particles = spawn_lattice_particles(&self.config, &mut rng);
+        self.particles = spawn_particles(&self.config, &mut rng);
+        let n = self.particles.len();
+        self.phi_scratch.resize(n, 0.0);
         self.step_count = 0;
         self.time = 0.0;
         self.compute_forces();
-        self.initial_energy = self.kinetic_energy() + self.potential_energy;
+        self.rebaseline();
+    }
+
+    /// Recomputes forces and resets baseline energy/momentum after live parameter edits.
+    pub fn apply_live_config(&mut self) {
+        self.compute_forces();
+        self.rebaseline();
+    }
+
+    pub fn rebaseline(&mut self) {
+        self.energy.kinetic = self.kinetic_energy();
+        self.initial_energy = self.energy.total();
         self.initial_momentum = self.total_momentum();
     }
 
-    /// Advance the system by one Velocity Verlet step (symplectic, time-reversible).
+    /// Inject a velocity impulse onto one particle to test bond breaking interactively.
+    pub fn kick_particle(&mut self, index: usize, delta_speed: f64) {
+        let Some(p) = self.particles.get_mut(index) else {
+            return;
+        };
+        let mut dir = p.vel;
+        if dir.norm_sq() < 1e-10 {
+            dir = Vec3::new(1.0, 0.0, 0.0);
+        } else {
+            dir = dir * (1.0 / dir.norm());
+        }
+        p.vel += dir * delta_speed;
+        if self.config.dimension == 2 {
+            p.vel.zero_z();
+        }
+        self.rebaseline();
+    }
+
+    /// Advance the system by one symplectic Velocity Verlet step.
     pub fn step(&mut self) {
         let dt = self.config.dt;
         let half_dt = 0.5 * dt;
@@ -77,7 +174,6 @@ impl Simulation {
         let is_periodic = self.config.boundary == BoundaryMode::Periodic;
         let box_size = self.config.box_size;
 
-        // 1. Half-step velocity & full-step position
         for p in &mut self.particles {
             p.pos += p.vel * dt + p.acc * half_dt2;
             p.vel += p.acc * half_dt;
@@ -95,10 +191,8 @@ impl Simulation {
             }
         }
 
-        // 2. Recompute forces/accelerations at the new positions
         self.compute_forces();
 
-        // 3. Complete velocity half-step
         for p in &mut self.particles {
             p.vel += p.acc * half_dt;
             if is_2d {
@@ -116,47 +210,220 @@ impl Simulation {
         }
     }
 
+    /// Exact conservative force evaluation covering:
+    /// 1. Short-range C^2 soft-sphere repulsion
+    /// 2. Continuous bond-order covalent well (energy stored in bond)
+    /// 3. Smooth valence over-coordination penalty (exact chain-rule force)
+    /// 4. Dynamic electronegativity partial charges + softened Coulomb (exact chain-rule force)
+    /// 5. Smooth wall repulsion (when boundary = SoftWalls)
     fn compute_forces(&mut self) {
         let n = self.particles.len();
         let is_2d = self.config.dimension == 2;
         let is_periodic = self.config.boundary == BoundaryMode::Periodic;
         let box_size = self.config.box_size;
-        let eps = self.config.repulsion.epsilon;
-        let rc = self.config.repulsion.cutoff;
+        let forces = &self.config.forces;
+        let species = &self.config.species;
+        let max_cut = forces.max_cutoff(self.config.max_radius());
+        let max_cut_sq = max_cut * max_cut;
 
         for p in &mut self.particles {
             p.acc = Vec3::ZERO;
+            p.coordination = 0.0;
+            p.charge = 0.0;
+            p.elec_potential = 0.0;
         }
+        self.bonds.clear();
+        self.pairs_scratch.clear();
+        self.phi_scratch.clear();
+        self.phi_scratch.resize(n, 0.0);
 
-        let mut pe = 0.0;
+        let mut pe_rep = 0.0;
+        let mut pe_bond = 0.0;
+        let mut pe_val = 0.0;
+        let mut pe_elec = 0.0;
+        let mut pe_wall = 0.0;
 
-        // Pairwise repulsion (O(N^2) for Prototype 1; cell lists come in Phase 2).
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let mut delta = self.particles[i].pos - self.particles[j].pos;
-                if is_periodic {
-                    delta.x = min_image(delta.x, box_size[0]);
-                    delta.y = min_image(delta.y, box_size[1]);
-                    if !is_2d {
-                        delta.z = min_image(delta.z, box_size[2]);
-                    }
+        // Collect candidate interacting pairs using O(N) cell list (or brute-force in tests).
+        let particles = &self.particles;
+        let pairs_scratch = &mut self.pairs_scratch;
+
+        let mut visit_pair = |i: usize, j: usize| {
+            let mut delta = particles[i].pos - particles[j].pos;
+            if is_periodic {
+                delta.x = min_image(delta.x, box_size[0]);
+                delta.y = min_image(delta.y, box_size[1]);
+                if !is_2d {
+                    delta.z = min_image(delta.z, box_size[2]);
                 }
-                if is_2d {
-                    delta.zero_z();
-                }
+            }
+            if is_2d {
+                delta.zero_z();
+            }
+            let r_sq = delta.norm_sq();
+            if r_sq >= max_cut_sq || r_sq <= 1e-20 {
+                return;
+            }
+            let r = r_sq.sqrt();
+            let si = &species[particles[i].species_idx];
+            let sj = &species[particles[j].species_idx];
+            let sigma = pair_sigma(si, sj);
 
-                let (pair_pe, force) = soft_repulsion(delta, eps, rc);
-                if pair_pe != 0.0 {
-                    pe += pair_pe;
-                    let inv_mi = 1.0 / self.particles[i].mass;
-                    let inv_mj = 1.0 / self.particles[j].mass;
-                    self.particles[i].acc += force * inv_mi;
-                    self.particles[j].acc -= force * inv_mj;
+            let (bo, dbo_dr) = if forces.enable_bonds {
+                bond_order(r, sigma, forces.bond_outer)
+            } else {
+                (0.0, 0.0)
+            };
+
+            let (g_elec, dg_elec_dr) = if forces.enable_electrostatics {
+                elec_kernel(r, forces.elec_strength, forces.elec_softening, forces.elec_cutoff)
+            } else {
+                (0.0, 0.0)
+            };
+
+            // Only store pairs that interact through at least one term.
+            if r < sigma || bo > 0.0 || g_elec != 0.0 {
+                pairs_scratch.push(PairCache {
+                    i,
+                    j,
+                    r,
+                    delta,
+                    bo,
+                    dbo_dr,
+                    g_elec,
+                    dg_elec_dr,
+                });
+            }
+        };
+
+        if self.use_cell_list && n > 16 {
+            self.pos_scratch.clear();
+            for p in &self.particles {
+                self.pos_scratch.push([p.pos.x, p.pos.y, p.pos.z]);
+            }
+            self.cell_list
+                .build(&self.pos_scratch, box_size, max_cut, is_2d, is_periodic);
+            self.cell_list.for_each_pair(&mut visit_pair);
+        } else {
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    visit_pair(i, j);
                 }
             }
         }
 
-        // Smooth wall repulsion (if not periodic)
+        // PASS 1: accumulate coordination C_i and bond-induced partial charges q_i.
+        if forces.enable_bonds {
+            for pc in &self.pairs_scratch {
+                if pc.bo <= 0.0 {
+                    continue;
+                }
+                self.particles[pc.i].coordination += pc.bo;
+                self.particles[pc.j].coordination += pc.bo;
+
+                if forces.enable_electrostatics && forces.charge_transfer != 0.0 {
+                    let chi_i = species[self.particles[pc.i].species_idx].electronegativity;
+                    let chi_j = species[self.particles[pc.j].species_idx].electronegativity;
+                    let dq = forces.charge_transfer * (chi_j - chi_i) * pc.bo;
+                    self.particles[pc.i].charge += dq;
+                    self.particles[pc.j].charge -= dq;
+                }
+            }
+        }
+
+        // Compute valence over-coordination energy and derivative phi_i = dV_val/dC_i.
+        if forces.enable_bonds && forces.valence_stiffness > 0.0 {
+            let k_val = forces.valence_stiffness;
+            for (i, p) in self.particles.iter().enumerate() {
+                let max_v = species[p.species_idx].max_valence;
+                let over = (p.coordination - max_v).max(0.0);
+                if over > 0.0 {
+                    pe_val += 0.5 * k_val * over * over;
+                    self.phi_scratch[i] = k_val * over;
+                }
+            }
+        }
+
+        // PASS 2: accumulate electrostatic potential psi_i = sum_j q_j g(r_ij) and pe_elec.
+        if forces.enable_electrostatics && forces.elec_strength != 0.0 && forces.charge_transfer != 0.0 {
+            for pc in &self.pairs_scratch {
+                if pc.g_elec == 0.0 {
+                    continue;
+                }
+                let qi = self.particles[pc.i].charge;
+                let qj = self.particles[pc.j].charge;
+                if qi == 0.0 && qj == 0.0 {
+                    continue;
+                }
+                pe_elec += qi * qj * pc.g_elec;
+                self.particles[pc.i].elec_potential += qj * pc.g_elec;
+                self.particles[pc.j].elec_potential += qi * pc.g_elec;
+            }
+        }
+
+        // PASS 3: exact pairwise forces dV/dr summed across all active terms.
+        for pc in &self.pairs_scratch {
+            let si = &species[self.particles[pc.i].species_idx];
+            let sj = &species[self.particles[pc.j].species_idx];
+            let sigma = pair_sigma(si, sj);
+            let mut dv_dr = 0.0;
+
+            // (1) Core repulsion
+            if pc.r < sigma {
+                let (v_rep, d_rep) = soft_repulsion_scalar(pc.r, forces.repulsion_epsilon, sigma);
+                pe_rep += v_rep;
+                dv_dr += d_rep;
+            }
+
+            // (2) Covalent bond-order well + active bond list
+            if forces.enable_bonds && pc.bo > 0.0 {
+                let d_ij = pair_well_depth(forces, si, sj);
+                let v_bond = -d_ij * pc.bo;
+                pe_bond += v_bond;
+                dv_dr += -d_ij * pc.dbo_dr;
+
+                // (3) Valence over-coordination chain rule
+                if pc.dbo_dr != 0.0 {
+                    dv_dr += (self.phi_scratch[pc.i] + self.phi_scratch[pc.j]) * pc.dbo_dr;
+                }
+
+                if pc.bo > 0.12 {
+                    self.bonds.push(ActiveBond {
+                        i: pc.i,
+                        j: pc.j,
+                        distance: pc.r,
+                        order: pc.bo,
+                        bond_energy: v_bond,
+                        delta: pc.delta,
+                    });
+                }
+            }
+
+            // (4) Electrostatics: direct Coulomb + exact charge-redistribution chain rule
+            if forces.enable_electrostatics && forces.elec_strength != 0.0 && forces.charge_transfer != 0.0 {
+                let qi = self.particles[pc.i].charge;
+                let qj = self.particles[pc.j].charge;
+                if qi != 0.0 || qj != 0.0 {
+                    dv_dr += qi * qj * pc.dg_elec_dr;
+                }
+                if forces.enable_bonds && pc.dbo_dr != 0.0 {
+                    let psi_i = self.particles[pc.i].elec_potential;
+                    let psi_j = self.particles[pc.j].elec_potential;
+                    let dq_dbo = forces.charge_transfer * (sj.electronegativity - si.electronegativity);
+                    dv_dr += (psi_i - psi_j) * dq_dbo * pc.dbo_dr;
+                }
+            }
+
+            if dv_dr != 0.0 {
+                // Force on i from j is -dV/dr * (r_i - r_j) / r.
+                let force = pc.delta * (-dv_dr / pc.r);
+                let inv_mi = 1.0 / self.particles[pc.i].mass;
+                let inv_mj = 1.0 / self.particles[pc.j].mass;
+                self.particles[pc.i].acc += force * inv_mi;
+                self.particles[pc.j].acc -= force * inv_mj;
+            }
+        }
+
+        // Smooth wall repulsion
         if !is_periodic {
             let weps = self.config.wall.epsilon;
             let wrc = self.config.wall.cutoff;
@@ -166,23 +433,30 @@ impl Simulation {
                 let (pe_x0, fx0) = soft_wall_1d(p.pos.x, weps, wrc);
                 let (pe_x1, fx1) = soft_wall_1d(box_size[0] - p.pos.x, weps, wrc);
                 p.acc.x += (fx0 - fx1) * inv_m;
-                pe += pe_x0 + pe_x1;
+                pe_wall += pe_x0 + pe_x1;
 
                 let (pe_y0, fy0) = soft_wall_1d(p.pos.y, weps, wrc);
                 let (pe_y1, fy1) = soft_wall_1d(box_size[1] - p.pos.y, weps, wrc);
                 p.acc.y += (fy0 - fy1) * inv_m;
-                pe += pe_y0 + pe_y1;
+                pe_wall += pe_y0 + pe_y1;
 
                 if !is_2d {
                     let (pe_z0, fz0) = soft_wall_1d(p.pos.z, weps, wrc);
                     let (pe_z1, fz1) = soft_wall_1d(box_size[2] - p.pos.z, weps, wrc);
                     p.acc.z += (fz0 - fz1) * inv_m;
-                    pe += pe_z0 + pe_z1;
+                    pe_wall += pe_z0 + pe_z1;
                 }
             }
         }
 
-        self.potential_energy = pe;
+        self.energy = EnergyBreakdown {
+            kinetic: self.kinetic_energy(),
+            repulsion: pe_rep,
+            bond: pe_bond,
+            valence: pe_val,
+            electrostatic: pe_elec,
+            wall: pe_wall,
+        };
     }
 
     pub fn kinetic_energy(&self) -> f64 {
@@ -200,12 +474,36 @@ impl Simulation {
         p_tot
     }
 
-    pub fn diagnostics(&self) -> Diagnostics {
-        let ke = self.kinetic_energy();
-        let pe = self.potential_energy;
-        let total = ke + pe;
-        let drift_rel = if self.initial_energy.abs() > 1e-15 {
-            (total - self.initial_energy) / self.initial_energy
+    pub fn species_counts(&self) -> Vec<usize> {
+        let mut counts = vec![0usize; self.config.species.len()];
+        for p in &self.particles {
+            counts[p.species_idx] += 1;
+        }
+        counts
+    }
+
+    pub fn molecule_census(&mut self) -> MoleculeCensus {
+        let species_ids: Vec<usize> = self.particles.iter().map(|p| p.species_idx).collect();
+        let edges: Vec<(usize, usize)> = self
+            .bonds
+            .iter()
+            .filter(|b| b.order >= 0.30)
+            .map(|b| (b.i, b.j))
+            .collect();
+        compute_census(
+            self.particles.len(),
+            &species_ids,
+            &self.config.species,
+            &edges,
+            &mut self.uf,
+        )
+    }
+
+    pub fn diagnostics(&mut self) -> Diagnostics {
+        self.energy.kinetic = self.kinetic_energy();
+        let total = self.energy.total();
+        let drift_rel = if self.initial_energy.abs() > 1e-12 {
+            (total - self.initial_energy) / self.initial_energy.abs()
         } else {
             total - self.initial_energy
         };
@@ -216,38 +514,63 @@ impl Simulation {
             .iter()
             .map(|p| p.vel.norm())
             .fold(0.0_f64, f64::max);
+        let bond_count = self.bonds.iter().filter(|b| b.order >= 0.30).count();
+        let molecules = self.molecule_census();
 
         Diagnostics {
             step: self.step_count,
             time: self.time,
-            kinetic_energy: ke,
-            potential_energy: pe,
-            total_energy: total,
+            energy: self.energy,
             initial_energy: self.initial_energy,
             energy_drift_rel: drift_rel,
             momentum,
             initial_momentum: self.initial_momentum,
             momentum_drift,
             max_speed,
+            bond_count,
+            molecules,
         }
+    }
+
+    /// Returns the total potential energy alone (handy for numerical gradient tests).
+    pub fn potential_energy(&mut self) -> f64 {
+        self.compute_forces();
+        self.energy.repulsion
+            + self.energy.bond
+            + self.energy.valence
+            + self.energy.electrostatic
+            + self.energy.wall
     }
 }
 
-fn spawn_lattice_particles(config: &SimConfig, rng: &mut Rng) -> Vec<Particle> {
-    let n = config.particle_count;
+fn spawn_particles(config: &SimConfig, rng: &mut Rng) -> Vec<Particle> {
+    let mut species_pool: Vec<usize> = Vec::with_capacity(config.total_particles());
+    for (idx, sp) in config.species.iter().enumerate() {
+        for _ in 0..sp.count {
+            species_pool.push(idx);
+        }
+    }
+    // Fisher-Yates shuffle so species are well mixed on the lattice.
+    for i in (1..species_pool.len()).rev() {
+        let j = (rng.next_u64() as usize) % (i + 1);
+        species_pool.swap(i, j);
+    }
+
+    let n = species_pool.len();
     let is_2d = config.dimension == 2;
+    let max_r = config.max_radius();
     let margin = if config.boundary == BoundaryMode::SoftWalls {
-        config.wall.cutoff + 0.35 * config.repulsion.cutoff
+        config.wall.cutoff + 1.2 * max_r
     } else {
-        0.5 * config.repulsion.cutoff
+        1.1 * max_r
     };
 
     let min_x = margin;
-    let max_x = (config.box_size[0] - margin).max(min_x + 0.1);
+    let max_x = (config.box_size[0] - margin).max(min_x + 0.2);
     let min_y = margin;
-    let max_y = (config.box_size[1] - margin).max(min_y + 0.1);
+    let max_y = (config.box_size[1] - margin).max(min_y + 0.2);
     let min_z = margin;
-    let max_z = (config.box_size[2] - margin).max(min_z + 0.1);
+    let max_z = (config.box_size[2] - margin).max(min_z + 0.2);
 
     let mut particles = Vec::with_capacity(n);
 
@@ -256,23 +579,29 @@ fn spawn_lattice_particles(config: &SimConfig, rng: &mut Rng) -> Vec<Particle> {
         let rows = (n + side - 1) / side;
         let dx = (max_x - min_x) / side.max(1) as f64;
         let dy = (max_y - min_y) / rows.max(1) as f64;
-        let jitter = 0.2 * dx.min(dy);
+        let jitter = 0.22 * dx.min(dy);
 
-        for idx in 0..n {
+        for (idx, &sp_idx) in species_pool.iter().enumerate() {
+            let sp = &config.species[sp_idx];
             let ix = idx % side;
             let iy = idx / side;
             let x = min_x + (ix as f64 + 0.5) * dx + rng.range(-jitter, jitter);
             let y = min_y + (iy as f64 + 0.5) * dy + rng.range(-jitter, jitter);
 
             let angle = rng.range(0.0, std::f64::consts::TAU);
-            let speed = config.initial_speed * rng.range(0.5, 1.2);
+            let speed = config.initial_speed * rng.range(0.4, 1.3) / sp.mass.sqrt();
             let vel = Vec3::new(speed * angle.cos(), speed * angle.sin(), 0.0);
 
             particles.push(Particle {
                 pos: Vec3::new(x, y, 0.0),
                 vel,
                 acc: Vec3::ZERO,
-                mass: config.mass,
+                mass: sp.mass,
+                radius: sp.radius,
+                species_idx: sp_idx,
+                coordination: 0.0,
+                charge: 0.0,
+                elec_potential: 0.0,
             });
         }
     } else {
@@ -283,7 +612,8 @@ fn spawn_lattice_particles(config: &SimConfig, rng: &mut Rng) -> Vec<Particle> {
         let dz = (max_z - min_z) / side.max(1) as f64;
         let jitter = 0.2 * dx.min(dy).min(dz);
 
-        for idx in 0..n {
+        for (idx, &sp_idx) in species_pool.iter().enumerate() {
+            let sp = &config.species[sp_idx];
             let ix = idx % side;
             let iy = (idx / side) % side;
             let iz = idx / layer;
@@ -294,7 +624,7 @@ fn spawn_lattice_particles(config: &SimConfig, rng: &mut Rng) -> Vec<Particle> {
             let phi = rng.range(0.0, std::f64::consts::TAU);
             let cos_theta = rng.range(-1.0, 1.0);
             let sin_theta = (1.0 - cos_theta * cos_theta).sqrt();
-            let speed = config.initial_speed * rng.range(0.5, 1.2);
+            let speed = config.initial_speed * rng.range(0.4, 1.3) / sp.mass.sqrt();
             let vel = Vec3::new(
                 speed * sin_theta * phi.cos(),
                 speed * sin_theta * phi.sin(),
@@ -305,19 +635,26 @@ fn spawn_lattice_particles(config: &SimConfig, rng: &mut Rng) -> Vec<Particle> {
                 pos: Vec3::new(x, y, z),
                 vel,
                 acc: Vec3::ZERO,
-                mass: config.mass,
+                mass: sp.mass,
+                radius: sp.radius,
+                species_idx: sp_idx,
+                coordination: 0.0,
+                charge: 0.0,
+                elec_potential: 0.0,
             });
         }
     }
 
-    // Remove net center-of-mass drift so initial total momentum is zero.
-    let mut avg_vel = Vec3::ZERO;
+    // Zero net center-of-mass momentum.
+    let mut total_p = Vec3::ZERO;
+    let mut total_m = 0.0;
     for p in &particles {
-        avg_vel += p.vel;
+        total_p += p.vel * p.mass;
+        total_m += p.mass;
     }
-    avg_vel = avg_vel * (1.0 / n as f64);
+    let com_vel = total_p * (1.0 / total_m.max(1e-12));
     for p in &mut particles {
-        p.vel -= avg_vel;
+        p.vel -= com_vel;
         if is_2d {
             p.vel.zero_z();
         }
@@ -352,97 +689,147 @@ mod tests {
     use super::*;
 
     #[test]
-    fn periodic_2d_conserves_energy_and_momentum() {
-        let mut cfg = SimConfig::default();
-        cfg.boundary = BoundaryMode::Periodic;
-        cfg.particle_count = 48;
-        cfg.dt = 0.004;
-
-        let mut sim = Simulation::new(cfg).unwrap();
-        let mut max_e_drift = 0.0_f64;
-        let mut max_p_drift = 0.0_f64;
-
-        for _ in 0..10_000 {
-            sim.step();
-            let d = sim.diagnostics();
-            max_e_drift = max_e_drift.max(d.energy_drift_rel.abs());
-            max_p_drift = max_p_drift.max(d.momentum_drift);
-        }
-
-        assert!(
-            max_e_drift < 1e-4,
-            "periodic 2D energy drift too large: {max_e_drift:e}"
-        );
-        assert!(
-            max_p_drift < 1e-11,
-            "periodic 2D momentum drift too large: {max_p_drift:e}"
-        );
-    }
-
-    #[test]
-    fn soft_walls_2d_conserves_energy() {
-        let mut cfg = SimConfig::default();
+    fn analytic_forces_match_full_finite_difference_gradient() {
+        // Small dense cluster with H, O, C all overlapping, bonded, over-coordinated, and charged!
+        let mut cfg = SimConfig::organic_soup();
+        cfg.box_size = [10.0, 10.0, 10.0];
         cfg.boundary = BoundaryMode::SoftWalls;
-        cfg.particle_count = 48;
-        cfg.dt = 0.004;
+        cfg.species[0].count = 3;
+        cfg.species[1].count = 3;
+        cfg.species[2].count = 2;
 
         let mut sim = Simulation::new(cfg).unwrap();
-        let mut max_e_drift = 0.0_f64;
-
-        for _ in 0..10_000 {
-            sim.step();
-            let d = sim.diagnostics();
-            max_e_drift = max_e_drift.max(d.energy_drift_rel.abs());
+        // Pack atoms tightly so repulsion, bond order, valence, AND electrostatics all fire.
+        let coords = [
+            [4.5, 4.7],
+            [5.4, 4.4],
+            [5.1, 5.5],
+            [4.8, 5.1],
+            [5.9, 5.1],
+            [4.2, 5.6],
+            [5.3, 4.9],
+            [4.7, 4.2],
+        ];
+        for (p, xy) in sim.particles.iter_mut().zip(coords.iter()) {
+            p.pos = Vec3::new(xy[0], xy[1], 0.0);
         }
 
-        assert!(
-            max_e_drift < 1e-4,
-            "soft_walls 2D energy drift too large: {max_e_drift:e}"
-        );
+        sim.compute_forces();
+        let analytic_f: Vec<Vec3> = sim.particles.iter().map(|p| p.acc * p.mass).collect();
+
+        // Sanity check that every force channel is actually active!
+        assert!(sim.energy.repulsion > 0.0);
+        assert!(sim.energy.bond < 0.0);
+        assert!(sim.energy.valence > 0.0, "expected over-coordination penalty active");
+        assert!(sim.energy.electrostatic.abs() > 0.0, "expected electrostatics active");
+
+        let h = 1e-6;
+        for i in 0..sim.particles.len() {
+            for axis in 0..2 {
+                let orig = sim.particles[i].pos;
+                let mut p_plus = orig;
+                let mut p_minus = orig;
+                if axis == 0 {
+                    p_plus.x += h;
+                    p_minus.x -= h;
+                } else {
+                    p_plus.y += h;
+                    p_minus.y -= h;
+                }
+
+                sim.particles[i].pos = p_plus;
+                let vp = sim.potential_energy();
+                sim.particles[i].pos = p_minus;
+                let vm = sim.potential_energy();
+                sim.particles[i].pos = orig;
+
+                let num_f = -(vp - vm) / (2.0 * h);
+                let ana_f = if axis == 0 {
+                    analytic_f[i].x
+                } else {
+                    analytic_f[i].y
+                };
+                let err = (ana_f - num_f).abs();
+                assert!(
+                    err < 1e-4,
+                    "gradient mismatch particle {i} axis {axis}: analytic={ana_f:.8} numeric={num_f:.8} err={err:.3e}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn periodic_3d_conserves_energy_and_momentum() {
-        let mut cfg = SimConfig::default();
-        cfg.dimension = 3;
+    fn cell_list_matches_brute_force_exactly() {
+        let mut cfg = SimConfig::organic_soup();
         cfg.boundary = BoundaryMode::Periodic;
-        cfg.particle_count = 27;
-        cfg.box_size = [12.0, 12.0, 12.0];
-        cfg.dt = 0.004;
+        cfg.species[0].count = 20;
+        cfg.species[1].count = 15;
+        cfg.species[2].count = 15;
+
+        let mut sim_cell = Simulation::new(cfg.clone()).unwrap();
+        let mut sim_brute = Simulation::new(cfg).unwrap();
+        sim_cell.use_cell_list = true;
+        sim_brute.use_cell_list = false;
+
+        sim_cell.step_n(20);
+        sim_brute.step_n(20);
+
+        for (a, b) in sim_cell.particles.iter().zip(sim_brute.particles.iter()) {
+            let dp = (a.pos - b.pos).norm();
+            let dv = (a.vel - b.vel).norm();
+            let dq = (a.charge - b.charge).abs();
+            assert!(dp < 1e-12, "pos mismatch: {dp:e}");
+            assert!(dv < 1e-12, "vel mismatch: {dv:e}");
+            assert!(dq < 1e-12, "charge mismatch: {dq:e}");
+        }
+    }
+
+    #[test]
+    fn organic_soup_periodic_conserves_energy_and_momentum() {
+        let mut cfg = SimConfig::organic_soup();
+        cfg.boundary = BoundaryMode::Periodic;
+        cfg.dt = 0.003;
+        cfg.species[0].count = 32;
+        cfg.species[1].count = 16;
+        cfg.species[2].count = 16;
+        cfg.box_size = [20.0, 20.0, 20.0];
 
         let mut sim = Simulation::new(cfg).unwrap();
-        let mut max_e_drift = 0.0_f64;
-        let mut max_p_drift = 0.0_f64;
+        let mut max_e = 0.0_f64;
+        let mut max_p = 0.0_f64;
+        let mut saw_bonds = false;
+
+        for _ in 0..4_000 {
+            sim.step();
+            let d = sim.diagnostics();
+            max_e = max_e.max(d.energy_drift_rel.abs());
+            max_p = max_p.max(d.momentum_drift);
+            if d.bond_count > 0 {
+                saw_bonds = true;
+            }
+        }
+
+        assert!(saw_bonds, "expected bonds to form in organic soup");
+        assert!(max_e < 5e-3, "energy drift too high: {max_e:e}");
+        assert!(max_p < 1e-10, "momentum drift too high: {max_p:e}");
+    }
+
+    #[test]
+    fn repulsion_only_still_conserves_precisely() {
+        let mut cfg = SimConfig::repulsion_only();
+        cfg.boundary = BoundaryMode::Periodic;
+        let mut sim = Simulation::new(cfg).unwrap();
+        let mut max_e = 0.0_f64;
+        let mut max_p = 0.0_f64;
 
         for _ in 0..5_000 {
             sim.step();
             let d = sim.diagnostics();
-            max_e_drift = max_e_drift.max(d.energy_drift_rel.abs());
-            max_p_drift = max_p_drift.max(d.momentum_drift);
+            max_e = max_e.max(d.energy_drift_rel.abs());
+            max_p = max_p.max(d.momentum_drift);
         }
 
-        assert!(
-            max_e_drift < 1e-4,
-            "periodic 3D energy drift too large: {max_e_drift:e}"
-        );
-        assert!(
-            max_p_drift < 1e-11,
-            "periodic 3D momentum drift too large: {max_p_drift:e}"
-        );
-    }
-
-    #[test]
-    fn repulsion_potential_matches_numerical_derivative() {
-        let eps = 8.0;
-        let rc = 1.6;
-        let h = 1e-6;
-        for r in [0.25, 0.7, 1.2, 1.55] {
-            let (vp, _) = soft_repulsion(Vec3::new(r + h, 0.0, 0.0), eps, rc);
-            let (vm, _) = soft_repulsion(Vec3::new(r - h, 0.0, 0.0), eps, rc);
-            let (_, f) = soft_repulsion(Vec3::new(r, 0.0, 0.0), eps, rc);
-            let num_f = -(vp - vm) / (2.0 * h);
-            let err = (f.x - num_f).abs();
-            assert!(err < 1e-5, "r={r}: analytic={} numeric={num_f}", f.x);
-        }
+        assert!(max_e < 1e-4, "energy drift too high: {max_e:e}");
+        assert!(max_p < 1e-11, "momentum drift too high: {max_p:e}");
     }
 }

@@ -1,0 +1,649 @@
+use std::collections::VecDeque;
+
+use atoms_core::force::{bare_pair_potential, effective_pair_potential, pair_bond_cutoff, pair_sigma};
+use atoms_core::{BoundaryMode, Diagnostics, Simulation};
+use egui::{Color32, CornerRadius, Pos2, RichText, Stroke, Vec2};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorMode {
+    Species,
+    Charge,
+    Speed,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EnergySample {
+    pub ke: f64,
+    pub pe_bond: f64,
+    pub total: f64,
+}
+
+pub struct UiState {
+    pub panel_open: bool,
+    pub color_mode: ColorMode,
+    pub show_bonds: bool,
+    pub selected_atom: Option<usize>,
+    pub plot_species_a: usize,
+    pub plot_species_b: usize,
+    pub steps_per_frame: u64,
+    pub energy_history: VecDeque<EnergySample>,
+    pub pending_preset: Option<&'static str>,
+    pub pending_reset: bool,
+    pub pending_step_once: bool,
+    pub pending_screenshot: bool,
+    pub pending_kick: Option<(usize, f64)>,
+    pub status_message: Option<(String, std::time::Instant)>,
+}
+
+impl UiState {
+    pub fn new() -> Self {
+        Self {
+            panel_open: true,
+            color_mode: ColorMode::Species,
+            show_bonds: true,
+            selected_atom: None,
+            plot_species_a: 0,
+            plot_species_b: 1,
+            steps_per_frame: 4,
+            energy_history: VecDeque::with_capacity(240),
+            pending_preset: None,
+            pending_reset: false,
+            pending_step_once: false,
+            pending_screenshot: false,
+            pending_kick: None,
+            status_message: None,
+        }
+    }
+
+    pub fn push_energy(&mut self, d: &Diagnostics) {
+        if self.energy_history.len() >= 240 {
+            self.energy_history.pop_front();
+        }
+        self.energy_history.push_back(EnergySample {
+            ke: d.energy.kinetic,
+            pe_bond: d.energy.bond,
+            total: d.energy.total(),
+        });
+    }
+
+    pub fn clamp_species(&mut self, len: usize) {
+        if len == 0 {
+            return;
+        }
+        if self.plot_species_a >= len {
+            self.plot_species_a = 0;
+        }
+        if self.plot_species_b >= len {
+            self.plot_species_b = (len - 1).min(1);
+        }
+    }
+}
+
+pub fn build_ui(
+    ctx: &egui::Context,
+    sim: &mut Simulation,
+    diag: &Diagnostics,
+    paused: &mut bool,
+    ui_state: &mut UiState,
+) {
+    ui_state.clamp_species(sim.config.species.len());
+
+    // Compact dark scientific styling
+    let mut style = (*ctx.style()).clone();
+    style.visuals = egui::Visuals::dark();
+    style.visuals.panel_fill = Color32::from_rgb(15, 19, 27);
+    style.visuals.window_fill = Color32::from_rgb(20, 25, 35);
+    style.visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(65, 78, 98));
+    ctx.set_style(style);
+
+    // Floating toggle chip when side panel is hidden
+    if !ui_state.panel_open {
+        egui::Area::new(egui::Id::new("panel_toggle"))
+            .fixed_pos(Pos2::new(10.0, 10.0))
+            .show(ctx, |ui| {
+                if ui.button("☰ Controls").clicked() {
+                    ui_state.panel_open = true;
+                }
+            });
+    }
+
+    if ui_state.panel_open {
+        egui::SidePanel::right("controls_panel")
+            .default_width(305.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading(RichText::new("atoms").strong().color(Color32::from_rgb(120, 200, 250)));
+                        ui.label(RichText::new("v0.2").small().weak());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("Hide panel").clicked() {
+                                ui_state.panel_open = false;
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    // Playback controls
+                    ui.horizontal_wrapped(|ui| {
+                        let play_label = if *paused { "▶ Play" } else { "⏸ Pause" };
+                        if ui.button(play_label).clicked() {
+                            *paused = !*paused;
+                        }
+                        if ui.button("⏭ Step").clicked() {
+                            *paused = true;
+                            ui_state.pending_step_once = true;
+                        }
+                        if ui.button("↻ Reset").clicked() {
+                            ui_state.pending_reset = true;
+                        }
+                        if ui.button("📷 Shot (S)").clicked() {
+                            ui_state.pending_screenshot = true;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Steps/frame:");
+                        ui.add(egui::Slider::new(&mut ui_state.steps_per_frame, 1..=25));
+                    });
+
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut sim.config.dt, 0.0005..=0.012)
+                                .logarithmic(true)
+                                .text("dt"),
+                        )
+                        .changed()
+                    {
+                        sim.apply_live_config();
+                    }
+
+                    // Presets
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Preset:").weak());
+                        if ui.small_button("Organic (H+O+C)").clicked() {
+                            ui_state.pending_preset = Some("organic");
+                        }
+                        if ui.small_button("Simple (H+O)").clicked() {
+                            ui_state.pending_preset = Some("simple");
+                        }
+                        if ui.small_button("Repulsion").clicked() {
+                            ui_state.pending_preset = Some("repulsion");
+                        }
+                    });
+
+                    if let Some((msg, when)) = &ui_state.status_message {
+                        if when.elapsed().as_secs() < 4 {
+                            ui.label(RichText::new(msg).small().color(Color32::from_rgb(130, 230, 160)));
+                        }
+                    }
+
+                    ui.separator();
+
+                    // Diagnostics & Molecule Census
+                    ui.label(RichText::new("System & Molecules").strong());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(format!("N={}", sim.particles.len()));
+                        ui.monospace(format!("bonds={}", diag.bond_count));
+                        ui.monospace(format!("mols={}", diag.molecules.bonded_molecules));
+                        ui.monospace(format!("max={}", diag.molecules.largest_size));
+                    });
+                    if !diag.molecules.top_formulas.is_empty() {
+                        let summary: String = diag
+                            .molecules
+                            .top_formulas
+                            .iter()
+                            .take(6)
+                            .map(|(f, c)| format!("{f}×{c}"))
+                            .collect::<Vec<_>>()
+                            .join("  ");
+                        ui.label(RichText::new(summary).monospace().small().color(Color32::from_rgb(235, 205, 115)));
+                    }
+
+                    ui.add_space(4.0);
+                    egui::Grid::new("energy_grid").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
+                        ui.label(RichText::new("Kinetic (KE)").color(Color32::from_rgb(245, 175, 85)));
+                        ui.monospace(format!("{:>8.2}", diag.energy.kinetic));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Bond well (PE_bond)").color(Color32::from_rgb(95, 215, 165)));
+                        ui.monospace(format!("{:>8.2}", diag.energy.bond));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Repulsion + Wall").color(Color32::from_rgb(165, 185, 210)));
+                        ui.monospace(format!("{:>8.2}", diag.energy.repulsion + diag.energy.wall));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Valence penalty").color(Color32::from_rgb(240, 125, 165)));
+                        ui.monospace(format!("{:>8.2}", diag.energy.valence));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Electrostatic").color(Color32::from_rgb(120, 185, 250)));
+                        ui.monospace(format!("{:>8.2}", diag.energy.electrostatic));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Total E").strong());
+                        ui.monospace(format!("{:>8.2}", diag.energy.total()));
+                        ui.end_row();
+
+                        ui.label("Drift dE/E0");
+                        let drift_color = if diag.energy_drift_rel.abs() < 5e-3 {
+                            Color32::from_rgb(120, 225, 145)
+                        } else {
+                            Color32::from_rgb(250, 120, 100)
+                        };
+                        ui.colored_label(drift_color, format!("{:+.2e}", diag.energy_drift_rel));
+                        ui.end_row();
+
+                        if sim.config.boundary == BoundaryMode::Periodic {
+                            ui.label("Momentum |dP|");
+                            ui.monospace(format!("{:.2e}", diag.momentum_drift));
+                            ui.end_row();
+                        }
+                    });
+
+                    // Live energy sparkline
+                    ui.add_space(4.0);
+                    draw_energy_chart(ui, &ui_state.energy_history);
+
+                    ui.separator();
+
+                    // Appearance & Legend
+                    ui.label(RichText::new("Color & Legend").strong());
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut ui_state.color_mode, ColorMode::Species, "Species");
+                        ui.selectable_value(&mut ui_state.color_mode, ColorMode::Charge, "Charge");
+                        ui.selectable_value(&mut ui_state.color_mode, ColorMode::Speed, "Speed");
+                    });
+                    ui.checkbox(&mut ui_state.show_bonds, "Show bonds (width = order)");
+
+                    let counts = sim.species_counts();
+                    for (idx, sp) in sim.config.species.iter().enumerate() {
+                        let col = Color32::from_rgb(
+                            (sp.color[0] * 255.0) as u8,
+                            (sp.color[1] * 255.0) as u8,
+                            (sp.color[2] * 255.0) as u8,
+                        );
+                        ui.horizontal(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(Vec2::splat(11.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 5.0, col);
+                            ui.label(format!(
+                                "{} (×{})  m={:.1}  val={:.0}  χ={:.2}",
+                                sp.symbol,
+                                counts.get(idx).copied().unwrap_or(0),
+                                sp.mass,
+                                sp.max_valence,
+                                sp.electronegativity
+                            ));
+                        });
+                    }
+
+                    ui.separator();
+
+                    // Force Parameters
+                    ui.collapsing(RichText::new("Forces & Parameters").strong(), |ui| {
+                        let mut changed = false;
+                        changed |= ui.checkbox(&mut sim.config.forces.enable_bonds, "Enable covalent bonds").changed();
+                        changed |= ui.checkbox(&mut sim.config.forces.enable_electrostatics, "Enable electrostatics (χ)").changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut sim.config.forces.repulsion_epsilon, 2.0..=30.0).text("Repulsion ε"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut sim.config.forces.bond_depth, 0.0..=8.0).text("Bond depth D"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut sim.config.forces.bond_outer, 0.3..=2.0).text("Bond range"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut sim.config.forces.valence_stiffness, 0.0..=20.0).text("Valence k"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut sim.config.forces.elec_strength, 0.0..=8.0).text("Coulomb k_e"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut sim.config.forces.charge_transfer, 0.0..=1.5).text("Charge xfer"))
+                            .changed();
+
+                        if changed {
+                            sim.apply_live_config();
+                        }
+                    });
+
+                    ui.separator();
+
+                    // Pair potential curve viewer
+                    ui.label(RichText::new("Action Potential V(r)").strong());
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("sp_a")
+                            .width(60.0)
+                            .selected_text(&sim.config.species[ui_state.plot_species_a].symbol)
+                            .show_ui(ui, |ui| {
+                                for (idx, sp) in sim.config.species.iter().enumerate() {
+                                    ui.selectable_value(&mut ui_state.plot_species_a, idx, &sp.symbol);
+                                }
+                            });
+                        ui.label("↔");
+                        egui::ComboBox::from_id_salt("sp_b")
+                            .width(60.0)
+                            .selected_text(&sim.config.species[ui_state.plot_species_b].symbol)
+                            .show_ui(ui, |ui| {
+                                for (idx, sp) in sim.config.species.iter().enumerate() {
+                                    ui.selectable_value(&mut ui_state.plot_species_b, idx, &sp.symbol);
+                                }
+                            });
+                    });
+
+                    draw_potential_plot(
+                        ui,
+                        sim,
+                        ui_state.plot_species_a,
+                        ui_state.plot_species_b,
+                        None,
+                        None,
+                    );
+
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Click any atom to inspect • Scroll zoom • Right-drag pan")
+                            .small()
+                            .weak(),
+                    );
+                });
+            });
+    }
+
+    // Floating Inspector Pop-up for clicked atom
+    if let Some(atom_idx) = ui_state.selected_atom {
+        if atom_idx >= sim.particles.len() {
+            ui_state.selected_atom = None;
+        } else {
+            let mut open = true;
+            let sp_idx = sim.particles[atom_idx].species_idx;
+            let sp = sim.config.species[sp_idx].clone();
+            let p = sim.particles[atom_idx].clone();
+            let ke = 0.5 * p.mass * p.vel.norm_sq();
+
+            // Gather active bonds involving this atom
+            let neighbor_bonds: Vec<(usize, String, f64, f64, f64)> = sim
+                .bonds
+                .iter()
+                .filter_map(|b| {
+                    let other = if b.i == atom_idx {
+                        b.j
+                    } else if b.j == atom_idx {
+                        b.i
+                    } else {
+                        return None;
+                    };
+                    let sym = sim.config.species[sim.particles[other].species_idx]
+                        .symbol
+                        .clone();
+                    Some((other, sym, b.distance, b.order, b.bond_energy))
+                })
+                .collect();
+
+            egui::Window::new(format!("Atom #{atom_idx} — {} ({})", sp.symbol, sp.name))
+                .open(&mut open)
+                .default_pos(Pos2::new(16.0, 16.0))
+                .default_width(290.0)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    egui::Grid::new("atom_grid").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
+                        ui.label("Position");
+                        ui.monospace(format!("({:.2}, {:.2})", p.pos.x, p.pos.y));
+                        ui.end_row();
+                        ui.label("Speed / KE");
+                        ui.monospace(format!("{:.2}  /  {:.2}", p.vel.norm(), ke));
+                        ui.end_row();
+                        ui.label("Mass");
+                        ui.monospace(format!("{:.2}", p.mass));
+                        ui.end_row();
+                        ui.label("Coordination");
+                        let c_col = if p.coordination > sp.max_valence + 0.1 {
+                            Color32::from_rgb(255, 130, 110)
+                        } else {
+                            Color32::from_rgb(130, 230, 165)
+                        };
+                        ui.colored_label(c_col, format!("{:.2} / {:.0}", p.coordination, sp.max_valence));
+                        ui.end_row();
+                        ui.label("Partial charge q");
+                        let q_col = if p.charge < -0.02 {
+                            Color32::from_rgb(110, 190, 255)
+                        } else if p.charge > 0.02 {
+                            Color32::from_rgb(255, 140, 100)
+                        } else {
+                            Color32::LIGHT_GRAY
+                        };
+                        ui.colored_label(q_col, format!("{:+.3} (χ={:.2})", p.charge, sp.electronegativity));
+                        ui.end_row();
+                    });
+
+                    ui.separator();
+                    ui.label(RichText::new(format!("Active bonds ({})", neighbor_bonds.len())).strong());
+                    if neighbor_bonds.is_empty() {
+                        ui.label(RichText::new("No active bonds").weak().small());
+                    } else {
+                        for (other, sym, dist, order, energy) in neighbor_bonds.iter().take(6) {
+                            ui.horizontal(|ui| {
+                                if ui.small_button(format!("#{other} {sym}")).clicked() {
+                                    ui_state.selected_atom = Some(*other);
+                                }
+                                ui.monospace(format!("r={dist:.2} b={order:.2} V={energy:+.2}"));
+                            });
+                        }
+                    }
+
+                    // Live effective potential plot against strongest bonded neighbor (or same species)
+                    if let Some(&(other_idx, _, dist, order, _)) = neighbor_bonds
+                        .iter()
+                        .max_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
+                    {
+                        let other_sp = sim.particles[other_idx].species_idx;
+                        let ext_a = (p.coordination - order).max(0.0);
+                        let ext_b = (sim.particles[other_idx].coordination - order).max(0.0);
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Live V_eff(r) vs #{other_idx} {}",
+                                sim.config.species[other_sp].symbol
+                            ))
+                            .small()
+                            .strong(),
+                        );
+                        draw_potential_plot(
+                            ui,
+                            sim,
+                            sp_idx,
+                            other_sp,
+                            Some((ext_a, ext_b, p.charge, sim.particles[other_idx].charge)),
+                            Some(dist),
+                        );
+                    }
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("⚡ Kick (+3.0 speed)").clicked() {
+                            ui_state.pending_kick = Some((atom_idx, 3.0));
+                        }
+                    });
+                });
+
+            if !open {
+                ui_state.selected_atom = None;
+            }
+        }
+    }
+}
+
+fn draw_energy_chart(ui: &mut egui::Ui, history: &VecDeque<EnergySample>) {
+    let desired = Vec2::new(ui.available_width().max(180.0), 62.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(10, 13, 19));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, Color32::from_rgb(40, 48, 62)),
+        egui::StrokeKind::Inside,
+    );
+
+    if history.len() < 2 {
+        return;
+    }
+
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for s in history {
+        for v in [s.ke, s.pe_bond, s.total] {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+    }
+    let span = (max_v - min_v).max(1.0);
+    let pad_y = 0.08 * span;
+    let lo = min_v - pad_y;
+    let hi = max_v + pad_y;
+
+    let to_pt = |i: usize, val: f64| -> Pos2 {
+        let x = rect.left() + 4.0 + (rect.width() - 8.0) * (i as f32 / (history.len() - 1) as f32);
+        let t = ((val - lo) / (hi - lo)) as f32;
+        let y = rect.bottom() - 4.0 - (rect.height() - 8.0) * t;
+        Pos2::new(x, y)
+    };
+
+    // Zero baseline
+    if lo < 0.0 && hi > 0.0 {
+        let y0 = to_pt(0, 0.0).y;
+        painter.line_segment(
+            [Pos2::new(rect.left() + 2.0, y0), Pos2::new(rect.right() - 2.0, y0)],
+            Stroke::new(1.0_f32, Color32::from_rgb(45, 55, 70)),
+        );
+    }
+
+    let series: &[(Color32, fn(&EnergySample) -> f64)] = &[
+        (Color32::from_rgb(95, 215, 165), |s| s.pe_bond),
+        (Color32::from_rgb(245, 175, 85), |s| s.ke),
+        (Color32::from_rgb(235, 240, 248), |s| s.total),
+    ];
+
+    for &(color, f) in series {
+        let pts: Vec<Pos2> = history.iter().enumerate().map(|(i, s)| to_pt(i, f(s))).collect();
+        painter.add(egui::Shape::line(pts, Stroke::new(1.5_f32, color)));
+    }
+}
+
+fn draw_potential_plot(
+    ui: &mut egui::Ui,
+    sim: &Simulation,
+    sp_a_idx: usize,
+    sp_b_idx: usize,
+    env: Option<(f64, f64, f64, f64)>,
+    current_r: Option<f64>,
+) {
+    let sp_a = &sim.config.species[sp_a_idx];
+    let sp_b = &sim.config.species[sp_b_idx];
+    let sigma = pair_sigma(sp_a, sp_b);
+    let r_cut = pair_bond_cutoff(&sim.config.forces, sp_a, sp_b);
+    let r_min = (0.55 * sigma).max(0.2);
+    let r_max = (r_cut + 0.6).max(sigma + 1.0);
+
+    let desired = Vec2::new(ui.available_width().max(180.0), 108.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(10, 13, 19));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, Color32::from_rgb(40, 48, 62)),
+        egui::StrokeKind::Inside,
+    );
+
+    let samples = 72usize;
+    let mut bare_vals = Vec::with_capacity(samples);
+    let mut eff_vals = Vec::with_capacity(samples);
+    let mut min_v = -0.5_f64;
+    let mut max_v = 1.0_f64;
+    let cap_v = (sim.config.forces.bond_depth * 2.2).max(5.0);
+
+    for k in 0..samples {
+        let r = r_min + (r_max - r_min) * (k as f64 / (samples - 1) as f64);
+        let vb = bare_pair_potential(&sim.config.forces, sp_a, sp_b, r).clamp(-cap_v, cap_v);
+        bare_vals.push((r, vb));
+        min_v = min_v.min(vb);
+        max_v = max_v.max(vb);
+
+        if let Some((ea, eb, qa, qb)) = env {
+            let ve = effective_pair_potential(&sim.config.forces, sp_a, sp_b, ea, eb, qa, qb, r)
+                .clamp(-cap_v, cap_v);
+            eff_vals.push((r, ve));
+            min_v = min_v.min(ve);
+            max_v = max_v.max(ve);
+        }
+    }
+
+    let pad = 0.1 * (max_v - min_v).max(1.0);
+    let lo = min_v - pad;
+    let hi = max_v + pad;
+
+    let to_pt = |r: f64, v: f64| -> Pos2 {
+        let tx = ((r - r_min) / (r_max - r_min)) as f32;
+        let ty = ((v - lo) / (hi - lo)) as f32;
+        Pos2::new(
+            rect.left() + 6.0 + (rect.width() - 12.0) * tx,
+            rect.bottom() - 6.0 - (rect.height() - 12.0) * ty,
+        )
+    };
+
+    // Zero potential line
+    let y0 = to_pt(r_min, 0.0).y;
+    painter.line_segment(
+        [Pos2::new(rect.left() + 2.0, y0), Pos2::new(rect.right() - 2.0, y0)],
+        Stroke::new(1.0_f32, Color32::from_rgb(55, 65, 82)),
+    );
+
+    // Bare potential curve (cyan)
+    let bare_pts: Vec<Pos2> = bare_vals.iter().map(|&(r, v)| to_pt(r, v)).collect();
+    painter.add(egui::Shape::line(
+        bare_pts,
+        Stroke::new(1.8_f32, Color32::from_rgb(90, 200, 245)),
+    ));
+
+    // Effective potential curve (amber) when inside a molecule
+    if !eff_vals.is_empty() {
+        let eff_pts: Vec<Pos2> = eff_vals.iter().map(|&(r, v)| to_pt(r, v)).collect();
+        painter.add(egui::Shape::line(
+            eff_pts,
+            Stroke::new(2.0_f32, Color32::from_rgb(250, 185, 70)),
+        ));
+    }
+
+    // Current pair distance dot
+    if let Some(r_now) = current_r {
+        if r_now >= r_min && r_now <= r_max {
+            let v_now = if let Some((ea, eb, qa, qb)) = env {
+                effective_pair_potential(&sim.config.forces, sp_a, sp_b, ea, eb, qa, qb, r_now)
+            } else {
+                bare_pair_potential(&sim.config.forces, sp_a, sp_b, r_now)
+            }
+            .clamp(-cap_v, cap_v);
+            let pt = to_pt(r_now, v_now);
+            painter.circle_filled(pt, 4.5, Color32::from_rgb(255, 240, 110));
+        }
+    }
+
+    // Tiny legend caption inside corner
+    let well_depth = bare_vals.iter().map(|&(_, v)| v).fold(0.0_f64, f64::min);
+    let label = if env.is_some() {
+        format!("cyan=bare ({well_depth:.1})  amber=live eff")
+    } else {
+        format!("well={well_depth:.2}  r_eq={sigma:.2}  r_cut={r_cut:.2}")
+    };
+    painter.text(
+        Pos2::new(rect.left() + 6.0, rect.top() + 3.0),
+        egui::Align2::LEFT_TOP,
+        label,
+        egui::FontId::monospace(10.0),
+        Color32::from_rgb(175, 190, 210),
+    );
+}

@@ -1,14 +1,20 @@
-use std::env;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
+mod ui;
 
-use atoms_core::{BoundaryMode, SimConfig, Simulation};
+use std::env;
+use std::fs::{self, File};
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use atoms_core::{BoundaryMode, Diagnostics, SimConfig, Simulation};
 use bytemuck::{Pod, Zeroable};
+use egui_wgpu::ScreenDescriptor;
+use ui::{build_ui, ColorMode, UiState};
 use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -17,17 +23,712 @@ use winit::window::{Window, WindowId};
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     scale: [f32; 2],
+    camera: [f32; 2],
     box_size: [f32; 2],
-    radius: f32,
-    _pad: f32,
+    _pad: [f32; 2],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct AtomInstance {
     pos: [f32; 2],
-    speed_norm: f32,
+    radius: f32,
+    selected: f32,
+    color: [f32; 3],
+    charge_norm: f32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BondInstance {
+    a: [f32; 2],
+    b: [f32; 2],
+    width: f32,
+    order: f32,
+    color: [f32; 3],
+}
+
+struct Camera2D {
+    center: [f64; 2],
+    zoom: f64,
+}
+
+impl Camera2D {
+    fn new(box_size: [f64; 3]) -> Self {
+        Self {
+            center: [0.5 * box_size[0], 0.5 * box_size[1]],
+            zoom: 1.0,
+        }
+    }
+
+    fn uniforms(&self, viewport_w: f32, viewport_h: f32, box_size: [f64; 3]) -> Uniforms {
+        let lx = box_size[0] as f32;
+        let ly = box_size[1] as f32;
+        let aspect = viewport_w.max(1.0) / viewport_h.max(1.0);
+        let pad = 1.10_f32;
+        let half_w = 0.5 * lx * pad / self.zoom as f32;
+        let half_h = 0.5 * ly * pad / self.zoom as f32;
+        let world_aspect = half_w / half_h;
+        let (sx, sy) = if aspect >= world_aspect {
+            (1.0 / (half_h * aspect), 1.0 / half_h)
+        } else {
+            (1.0 / half_w, aspect / half_w)
+        };
+        Uniforms {
+            scale: [sx, sy],
+            camera: [self.center[0] as f32, self.center[1] as f32],
+            box_size: [lx, ly],
+            _pad: [0.0, 0.0],
+        }
+    }
+
+    fn screen_to_world(
+        &self,
+        px: f32,
+        py: f32,
+        view_w: f32,
+        view_h: f32,
+        box_size: [f64; 3],
+    ) -> [f64; 2] {
+        let u = self.uniforms(view_w, view_h, box_size);
+        let ndc_x = (px / view_w.max(1.0)) * 2.0 - 1.0;
+        let ndc_y = 1.0 - (py / view_h.max(1.0)) * 2.0;
+        [
+            self.center[0] + (ndc_x / u.scale[0]) as f64,
+            self.center[1] + (ndc_y / u.scale[1]) as f64,
+        ]
+    }
+}
+
+struct WorldRenderer {
+    uniform_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    atom_buf: wgpu::Buffer,
+    atom_capacity: usize,
+    bond_buf: wgpu::Buffer,
+    bond_capacity: usize,
+    box_pipeline: wgpu::RenderPipeline,
+    bond_pipeline: wgpu::RenderPipeline,
+    atom_pipeline: wgpu::RenderPipeline,
+}
+
+impl WorldRenderer {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let uniforms = Uniforms {
+            scale: [1.0, 1.0],
+            camera: [0.0, 0.0],
+            box_size: [30.0, 30.0],
+            _pad: [0.0, 0.0],
+        };
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("atoms-uniforms"),
+            contents: bytemuck::bytes_of(&uniforms),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("atoms-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("atoms-bg"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            }],
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("atoms-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("atoms-layout"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+
+        let box_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("box-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_box"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_box"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let bond_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("bond-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_bond"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<BondInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x2,
+                        1 => Float32x2,
+                        2 => Float32,
+                        3 => Float32,
+                        4 => Float32x3,
+                    ],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_bond"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let atom_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("atom-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_atom"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<AtomInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x2,
+                        1 => Float32,
+                        2 => Float32,
+                        3 => Float32x3,
+                        4 => Float32,
+                    ],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_atom"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let atom_capacity = 256;
+        let atom_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("atoms-instances"),
+            size: (atom_capacity * std::mem::size_of::<AtomInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bond_capacity = 512;
+        let bond_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bond-instances"),
+            size: (bond_capacity * std::mem::size_of::<BondInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            uniform_buf,
+            bind_group,
+            atom_buf,
+            atom_capacity,
+            bond_buf,
+            bond_capacity,
+            box_pipeline,
+            bond_pipeline,
+            atom_pipeline,
+        }
+    }
+
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        uniforms: &Uniforms,
+        atoms: &[AtomInstance],
+        bonds: &[BondInstance],
+    ) {
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(uniforms));
+
+        if atoms.len() > self.atom_capacity {
+            self.atom_capacity = atoms.len().next_power_of_two();
+            self.atom_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("atoms-instances"),
+                size: (self.atom_capacity * std::mem::size_of::<AtomInstance>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !atoms.is_empty() {
+            queue.write_buffer(&self.atom_buf, 0, bytemuck::cast_slice(atoms));
+        }
+
+        if bonds.len() > self.bond_capacity {
+            self.bond_capacity = bonds.len().next_power_of_two();
+            self.bond_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bond-instances"),
+                size: (self.bond_capacity * std::mem::size_of::<BondInstance>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !bonds.is_empty() {
+            queue.write_buffer(&self.bond_buf, 0, bytemuck::cast_slice(bonds));
+        }
+    }
+
+    fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        viewport: [u32; 4],
+        atom_count: u32,
+        bond_count: u32,
+        clear_full: bool,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("world-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: if clear_full {
+                        wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.004,
+                            g: 0.006,
+                            b: 0.011,
+                            a: 1.0,
+                        })
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+        });
+
+        let [vx, vy, vw, vh] = viewport;
+        pass.set_viewport(vx as f32, vy as f32, vw.max(1) as f32, vh.max(1) as f32, 0.0, 1.0);
+        pass.set_scissor_rect(vx, vy, vw.max(1), vh.max(1));
+        pass.set_bind_group(0, &self.bind_group, &[]);
+
+        pass.set_pipeline(&self.box_pipeline);
+        pass.draw(0..5, 0..1);
+
+        if bond_count > 0 {
+            pass.set_pipeline(&self.bond_pipeline);
+            pass.set_vertex_buffer(0, self.bond_buf.slice(..));
+            pass.draw(0..6, 0..bond_count);
+        }
+
+        if atom_count > 0 {
+            pass.set_pipeline(&self.atom_pipeline);
+            pass.set_vertex_buffer(0, self.atom_buf.slice(..));
+            pass.draw(0..6, 0..atom_count);
+        }
+    }
+}
+
+fn fill_instances(
+    sim: &Simulation,
+    ui_state: &UiState,
+    atoms_out: &mut Vec<AtomInstance>,
+    bonds_out: &mut Vec<BondInstance>,
+) {
+    atoms_out.clear();
+    bonds_out.clear();
+
+    let ref_speed = (sim.config.initial_speed.max(0.5) * 2.5) as f32;
+    let selected = ui_state.selected_atom;
+
+    for (idx, p) in sim.particles.iter().enumerate() {
+        let sp = &sim.config.species[p.species_idx];
+        let color = match ui_state.color_mode {
+            ColorMode::Species => sp.color,
+            ColorMode::Speed => speed_ramp((p.vel.norm() as f32 / ref_speed).clamp(0.0, 1.0)),
+            ColorMode::Charge => charge_ramp((p.charge as f32 * 2.2).clamp(-1.0, 1.0)),
+        };
+        let visual_radius = (p.radius * 0.60) as f32;
+
+        atoms_out.push(AtomInstance {
+            pos: [p.pos.x as f32, p.pos.y as f32],
+            radius: visual_radius,
+            selected: if selected == Some(idx) { 1.0 } else { 0.0 },
+            color,
+            charge_norm: (p.charge as f32 * 2.0).clamp(-1.0, 1.0),
+        });
+    }
+
+    if ui_state.show_bonds {
+        let lx = sim.config.box_size[0];
+        let ly = sim.config.box_size[1];
+        for b in &sim.bonds {
+            if b.order < 0.22 {
+                continue;
+            }
+            let pa = sim.particles[b.j].pos;
+            let pb = sim.particles[b.i].pos;
+            // Skip sticks that wrap across a periodic seam.
+            if (pa.x - pb.x).abs() > 0.5 * lx || (pa.y - pb.y).abs() > 0.5 * ly {
+                continue;
+            }
+            let chi_a = sim.config.species[sim.particles[b.j].species_idx].electronegativity;
+            let chi_b = sim.config.species[sim.particles[b.i].species_idx].electronegativity;
+            let polar = ((chi_a - chi_b).abs() / 0.7).clamp(0.0, 1.0) as f32;
+            let color = [
+                0.70 + 0.28 * polar,
+                0.86 - 0.14 * polar,
+                0.90 - 0.36 * polar,
+            ];
+            let width = (0.065 + 0.095 * b.order) as f32;
+            bonds_out.push(BondInstance {
+                a: [pa.x as f32, pa.y as f32],
+                b: [pb.x as f32, pb.y as f32],
+                width,
+                order: b.order as f32,
+                color,
+            });
+        }
+    }
+}
+
+fn speed_ramp(t: f32) -> [f32; 3] {
+    let slow = [0.24_f32, 0.62, 0.96];
+    let mid = [0.98_f32, 0.82, 0.32];
+    let fast = [0.95_f32, 0.34, 0.28];
+    if t < 0.5 {
+        let u = t * 2.0;
+        [
+            slow[0] + (mid[0] - slow[0]) * u,
+            slow[1] + (mid[1] - slow[1]) * u,
+            slow[2] + (mid[2] - slow[2]) * u,
+        ]
+    } else {
+        let u = (t - 0.5) * 2.0;
+        [
+            mid[0] + (fast[0] - mid[0]) * u,
+            mid[1] + (fast[1] - mid[1]) * u,
+            mid[2] + (fast[2] - mid[2]) * u,
+        ]
+    }
+}
+
+fn charge_ramp(q: f32) -> [f32; 3] {
+    let neg = [0.24_f32, 0.64, 0.98];
+    let neu = [0.68_f32, 0.72, 0.78];
+    let pos = [0.98_f32, 0.38, 0.28];
+    if q < 0.0 {
+        let u = -q;
+        [
+            neu[0] + (neg[0] - neu[0]) * u,
+            neu[1] + (neg[1] - neu[1]) * u,
+            neu[2] + (neg[2] - neu[2]) * u,
+        ]
+    } else {
+        let u = q;
+        [
+            neu[0] + (pos[0] - neu[0]) * u,
+            neu[1] + (pos[1] - neu[1]) * u,
+            neu[2] + (pos[2] - neu[2]) * u,
+        ]
+    }
+}
+
+fn save_texture_to_png(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    is_bgra: bool,
+    path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let bytes_per_pixel = 4u32;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let unpadded = width * bytes_per_pixel;
+    let padded = ((unpadded + align - 1) / align) * align;
+
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("screenshot-staging"),
+        size: (padded * height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("screenshot-copy"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(Some(encoder.finish()));
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv()??;
+
+    let data = slice.get_mapped_range();
+    let mut pixels = Vec::with_capacity((unpadded * height) as usize);
+    for row in 0..height as usize {
+        let start = row * padded as usize;
+        let row_bytes = &data[start..start + unpadded as usize];
+        if is_bgra {
+            for px in row_bytes.chunks_exact(4) {
+                pixels.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+        } else {
+            for px in row_bytes.chunks_exact(4) {
+                pixels.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+    }
+    drop(data);
+    staging.unmap();
+
+    let file = File::create(path)?;
+    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&pixels)?;
+    Ok(())
+}
+
+fn render_headless_screenshot(
+    mut sim: Simulation,
+    steps: u64,
+    out_path: &Path,
+    width: u32,
+    height: u32,
+    select_atom: Option<usize>,
+    show_ui: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut ui_state = UiState::new();
+    ui_state.panel_open = show_ui;
+    ui_state.selected_atom = select_atom;
+
+    // Sample energy history along the run so the sparkline is populated!
+    let samples = 60u64;
+    let chunk = (steps / samples).max(1);
+    let mut done = 0u64;
+    let d0 = sim.diagnostics();
+    ui_state.push_energy(&d0);
+    while done < steps {
+        let s = chunk.min(steps - done);
+        sim.step_n(s);
+        done += s;
+        let d = sim.diagnostics();
+        ui_state.push_energy(&d);
+    }
+    let diag = sim.diagnostics();
+
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .ok_or("no suitable GPU adapter found for headless rendering")?;
+
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("atoms-headless-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::default(),
+        },
+        None,
+    ))?;
+
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("headless-target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut world = WorldRenderer::new(&device, format);
+    let camera = Camera2D::new(sim.config.box_size);
+    let sim_width = if show_ui { width.saturating_sub(320) } else { width };
+    let uniforms = camera.uniforms(sim_width as f32, height as f32, sim.config.box_size);
+
+    let mut atom_inst = Vec::new();
+    let mut bond_inst = Vec::new();
+    fill_instances(&sim, &ui_state, &mut atom_inst, &mut bond_inst);
+    world.upload(&device, &queue, &uniforms, &atom_inst, &bond_inst);
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("headless-encoder"),
+    });
+    world.encode(
+        &mut encoder,
+        &view,
+        [0, 0, sim_width, height],
+        atom_inst.len() as u32,
+        bond_inst.len() as u32,
+        true,
+    );
+
+    if show_ui {
+        let egui_ctx = egui::Context::default();
+        let mut egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        let mut paused = true;
+        // Run two layout passes, uploading texture deltas on EVERY pass so the font atlas is never dropped!
+        let mut full_output = egui::FullOutput::default();
+        for _ in 0..2 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width as f32, height as f32),
+                )),
+                ..Default::default()
+            };
+            full_output = egui_ctx.run(raw_input, |ctx| {
+                build_ui(ctx, &mut sim, &diag, &mut paused, &mut ui_state);
+            });
+            for (id, delta) in &full_output.textures_delta.set {
+                egui_renderer.update_texture(&device, &queue, *id, delta);
+            }
+        }
+        let clipped = egui_ctx.tessellate(full_output.shapes, 1.0);
+        let screen_desc = ScreenDescriptor {
+            size_in_pixels: [width, height],
+            pixels_per_point: 1.0,
+        };
+        egui_renderer.update_buffers(&device, &queue, &mut encoder, &clipped, &screen_desc);
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui-headless-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            egui_renderer.render(&mut pass.forget_lifetime(), &clipped, &screen_desc);
+        }
+        for id in &full_output.textures_delta.free {
+            egui_renderer.free_texture(id);
+        }
+    }
+
+    queue.submit(Some(encoder.finish()));
+    save_texture_to_png(&device, &queue, &texture, width, height, false, out_path)?;
+
+    println!(
+        "saved screenshot {} ({}x{}) | step={} | N={} | bonds={} (drawn={}) | mols={} | E={:.3} (dE/E0={:+.2e})",
+        out_path.display(),
+        width,
+        height,
+        diag.step,
+        sim.particles.len(),
+        diag.bond_count,
+        bond_inst.len(),
+        diag.molecules.bonded_molecules,
+        diag.energy.total(),
+        diag.energy_drift_rel
+    );
+    Ok(())
+}
+
+// ---------------- Interactive Windowed App ----------------
 
 struct GpuState {
     window: Arc<Window>,
@@ -35,82 +736,177 @@ struct GpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    uniform_buf: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
-    instance_buf: wgpu::Buffer,
-    atom_pipeline: wgpu::RenderPipeline,
-    box_pipeline: wgpu::RenderPipeline,
+    world: WorldRenderer,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    offscreen: wgpu::Texture,
+    offscreen_size: (u32, u32),
 }
 
 struct App {
     sim: Simulation,
-    sim_steps_per_frame: u64,
     paused: bool,
-    instances: Vec<AtomInstance>,
+    ui_state: UiState,
+    camera: Camera2D,
+    atoms_inst: Vec<AtomInstance>,
+    bonds_inst: Vec<BondInstance>,
+    cursor_pos: [f32; 2],
+    panning: bool,
+    last_pan_pos: [f32; 2],
+    last_diag: Diagnostics,
+    last_sample_time: Instant,
     gpu: Option<GpuState>,
-    last_title_update: Instant,
 }
 
 impl App {
-    fn new(sim: Simulation, steps_per_frame: u64) -> Self {
-        let count = sim.particles.len();
+    fn new(mut sim: Simulation) -> Self {
+        let diag = sim.diagnostics();
+        let camera = Camera2D::new(sim.config.box_size);
+        let mut ui_state = UiState::new();
+        ui_state.push_energy(&diag);
         Self {
             sim,
-            sim_steps_per_frame: steps_per_frame,
             paused: false,
-            instances: Vec::with_capacity(count),
+            ui_state,
+            camera,
+            atoms_inst: Vec::new(),
+            bonds_inst: Vec::new(),
+            cursor_pos: [0.0, 0.0],
+            panning: false,
+            last_pan_pos: [0.0, 0.0],
+            last_diag: diag,
+            last_sample_time: Instant::now(),
             gpu: None,
-            last_title_update: Instant::now(),
         }
     }
 
-    fn compute_uniforms(&self, width: u32, height: u32) -> Uniforms {
-        let lx = self.sim.config.box_size[0] as f32;
-        let ly = self.sim.config.box_size[1] as f32;
-        let aspect = width.max(1) as f32 / height.max(1) as f32;
-        let pad = 1.12_f32;
-        let half_w = 0.5 * lx * pad;
-        let half_h = 0.5 * ly * pad;
-        let world_aspect = half_w / half_h;
-        let (sx, sy) = if aspect >= world_aspect {
-            (1.0 / (half_h * aspect), 1.0 / half_h)
-        } else {
-            (1.0 / half_w, aspect / half_w)
-        };
-        let visual_radius = (0.35 * self.sim.config.repulsion.cutoff as f32).max(0.2);
-
-        Uniforms {
-            scale: [sx, sy],
-            box_size: [lx, ly],
-            radius: visual_radius,
-            _pad: 0.0,
+    fn apply_pending_actions(&mut self) {
+        if let Some(preset) = self.ui_state.pending_preset.take() {
+            if let Some(cfg) = SimConfig::from_preset(preset) {
+                if let Ok(mut new_sim) = Simulation::new(cfg) {
+                    self.camera = Camera2D::new(new_sim.config.box_size);
+                    self.last_diag = new_sim.diagnostics();
+                    self.sim = new_sim;
+                    self.ui_state.selected_atom = None;
+                    self.ui_state.energy_history.clear();
+                    self.ui_state.push_energy(&self.last_diag);
+                    self.ui_state.clamp_species(self.sim.config.species.len());
+                }
+            }
+        }
+        if self.ui_state.pending_reset {
+            self.ui_state.pending_reset = false;
+            self.sim.reset();
+            self.last_diag = self.sim.diagnostics();
+            self.ui_state.energy_history.clear();
+            self.ui_state.push_energy(&self.last_diag);
+        }
+        if self.ui_state.pending_step_once {
+            self.ui_state.pending_step_once = false;
+            self.sim.step();
+            self.last_diag = self.sim.diagnostics();
+            self.ui_state.push_energy(&self.last_diag);
+        }
+        if let Some((idx, dv)) = self.ui_state.pending_kick.take() {
+            self.sim.kick_particle(idx, dv);
+            self.last_diag = self.sim.diagnostics();
+            self.ui_state.status_message = Some((format!("Kicked atom #{idx} (+{dv:.1})"), Instant::now()));
         }
     }
 
-    fn refresh_instances(&mut self) {
-        self.instances.clear();
-        let ref_speed = (self.sim.config.initial_speed.max(0.5) * 2.0) as f32;
-        for p in &self.sim.particles {
-            let speed = p.vel.norm() as f32;
-            self.instances.push(AtomInstance {
-                pos: [p.pos.x as f32, p.pos.y as f32],
-                speed_norm: (speed / ref_speed).clamp(0.0, 1.0),
-            });
-        }
-    }
-
-    fn render(&mut self) {
-        if !self.paused {
-            self.sim.step_n(self.sim_steps_per_frame);
-        }
-        self.refresh_instances();
-
+    fn pick_atom(&mut self) {
         let Some(gpu) = self.gpu.as_ref() else {
             return;
         };
+        let panel_px = if self.ui_state.panel_open {
+            (315.0 * gpu.window.scale_factor()) as f32
+        } else {
+            0.0
+        };
+        let sim_w = (gpu.config.width as f32 - panel_px).max(1.0);
+        let sim_h = gpu.config.height as f32;
+        if self.cursor_pos[0] > sim_w {
+            return;
+        }
+        let world = self.camera.screen_to_world(
+            self.cursor_pos[0],
+            self.cursor_pos[1],
+            sim_w,
+            sim_h,
+            self.sim.config.box_size,
+        );
+        let mut best: Option<(usize, f64)> = None;
+        for (idx, p) in self.sim.particles.iter().enumerate() {
+            let dx = p.pos.x - world[0];
+            let dy = p.pos.y - world[1];
+            let dist = (dx * dx + dy * dy).sqrt();
+            let hit_r = (p.radius * 1.45).max(0.75);
+            if dist <= hit_r && best.map_or(true, |(_, d)| dist < d) {
+                best = Some((idx, dist));
+            }
+        }
+        self.ui_state.selected_atom = best.map(|(idx, _)| idx);
+    }
 
-        gpu.queue
-            .write_buffer(&gpu.instance_buf, 0, bytemuck::cast_slice(&self.instances));
+    fn render(&mut self) {
+        self.apply_pending_actions();
+
+        if !self.paused {
+            self.sim.step_n(self.ui_state.steps_per_frame);
+            self.last_diag = self.sim.diagnostics();
+            if self.last_sample_time.elapsed().as_millis() >= 100 {
+                self.ui_state.push_energy(&self.last_diag);
+                self.last_sample_time = Instant::now();
+            }
+        } else {
+            self.last_diag = self.sim.diagnostics();
+        }
+
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+
+        let width = gpu.config.width.max(1);
+        let height = gpu.config.height.max(1);
+        let ppp = gpu.window.scale_factor() as f32;
+        let panel_px = if self.ui_state.panel_open {
+            (315.0 * ppp) as u32
+        } else {
+            0
+        };
+        let sim_w = width.saturating_sub(panel_px).max(1);
+
+        let uniforms = self.camera.uniforms(sim_w as f32, height as f32, self.sim.config.box_size);
+        fill_instances(&self.sim, &self.ui_state, &mut self.atoms_inst, &mut self.bonds_inst);
+        gpu.world
+            .upload(&gpu.device, &gpu.queue, &uniforms, &self.atoms_inst, &self.bonds_inst);
+
+        // Build egui UI
+        let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
+        let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
+            build_ui(ctx, &mut self.sim, &self.last_diag, &mut self.paused, &mut self.ui_state);
+        });
+        gpu.egui_state
+            .handle_platform_output(&gpu.window, full_output.platform_output);
+        let clipped = gpu.egui_ctx.tessellate(full_output.shapes, ppp);
+        let screen_desc = ScreenDescriptor {
+            size_in_pixels: [width, height],
+            pixels_per_point: ppp,
+        };
+
+        for (id, delta) in &full_output.textures_delta.set {
+            gpu.egui_renderer
+                .update_texture(&gpu.device, &gpu.queue, *id, delta);
+        }
+
+        // Ensure offscreen screenshot texture matches current window size if capturing
+        let take_shot = self.ui_state.pending_screenshot;
+        self.ui_state.pending_screenshot = false;
+        if take_shot && gpu.offscreen_size != (width, height) {
+            gpu.offscreen = create_offscreen_texture(&gpu.device, gpu.config.format, width, height);
+            gpu.offscreen_size = (width, height);
+        }
 
         let output = match gpu.surface.get_current_texture() {
             Ok(tex) => tex,
@@ -123,8 +919,7 @@ impl App {
                 return;
             }
         };
-
-        let view = output
+        let target_view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -134,55 +929,134 @@ impl App {
                 label: Some("atoms-frame"),
             });
 
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("atoms-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.045,
-                            g: 0.055,
-                            b: 0.075,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
+        gpu.egui_renderer
+            .update_buffers(&gpu.device, &gpu.queue, &mut encoder, &clipped, &screen_desc);
 
-            pass.set_bind_group(0, &gpu.bind_group, &[]);
-
-            pass.set_pipeline(&gpu.box_pipeline);
-            pass.draw(0..5, 0..1);
-
-            pass.set_pipeline(&gpu.atom_pipeline);
-            pass.set_vertex_buffer(0, gpu.instance_buf.slice(..));
-            pass.draw(0..6, 0..self.instances.len() as u32);
+        // Render world + egui onto offscreen target when taking screenshot, else directly to surface
+        if take_shot {
+            let off_view = gpu
+                .offscreen
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            gpu.world.encode(
+                &mut encoder,
+                &off_view,
+                [0, 0, sim_w, height],
+                self.atoms_inst.len() as u32,
+                self.bonds_inst.len() as u32,
+                true,
+            );
+            {
+                let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("egui-offscreen"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &off_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                });
+                gpu.egui_renderer
+                    .render(&mut pass.forget_lifetime(), &clipped, &screen_desc);
+            }
+            encoder.copy_texture_to_texture(
+                gpu.offscreen.as_image_copy(),
+                output.texture.as_image_copy(),
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        } else {
+            gpu.world.encode(
+                &mut encoder,
+                &target_view,
+                [0, 0, sim_w, height],
+                self.atoms_inst.len() as u32,
+                self.bonds_inst.len() as u32,
+                true,
+            );
+            {
+                let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("egui-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                });
+                gpu.egui_renderer
+                    .render(&mut pass.forget_lifetime(), &clipped, &screen_desc);
+            }
         }
 
         gpu.queue.submit(std::iter::once(encoder.finish()));
+
+        if take_shot {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let path = PathBuf::from(format!("screenshots/atoms-{ts}-step{}.png", self.sim.step_count));
+            let is_bgra = matches!(
+                gpu.config.format,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+            );
+            match save_texture_to_png(&gpu.device, &gpu.queue, &gpu.offscreen, width, height, is_bgra, &path) {
+                Ok(()) => {
+                    let msg = format!("Saved {}", path.display());
+                    println!("{msg}");
+                    self.ui_state.status_message = Some((msg, Instant::now()));
+                }
+                Err(e) => {
+                    let msg = format!("Screenshot error: {e}");
+                    eprintln!("{msg}");
+                    self.ui_state.status_message = Some((msg, Instant::now()));
+                }
+            }
+        }
+
         output.present();
 
-        if self.last_title_update.elapsed().as_millis() >= 250 {
-            let d = self.sim.diagnostics();
-            let state = if self.paused { "PAUSED" } else { "RUN" };
-            let title = format!(
-                "atoms [{state}] | N={} | step={} | E={:.4} (dE/E0={:+.2e}) | |dP|={:.2e} | Space/R/Esc",
-                self.sim.particles.len(),
-                d.step,
-                d.total_energy,
-                d.energy_drift_rel,
-                d.momentum_drift
-            );
-            gpu.window.set_title(&title);
-            self.last_title_update = Instant::now();
+        for id in &full_output.textures_delta.free {
+            gpu.egui_renderer.free_texture(id);
         }
     }
+}
+
+fn create_offscreen_texture(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("atoms-offscreen-shot"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
 }
 
 impl ApplicationHandler for App {
@@ -192,8 +1066,8 @@ impl ApplicationHandler for App {
         }
 
         let attrs = Window::default_attributes()
-            .with_title("atoms — Prototype 1 (2D repulsion)")
-            .with_inner_size(LogicalSize::new(900.0, 900.0));
+            .with_title("atoms v0.2 — Simplified Chemistry Sandbox")
+            .with_inner_size(LogicalSize::new(1280.0, 820.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
 
         let instance = wgpu::Instance::default();
@@ -229,7 +1103,7 @@ impl ApplicationHandler for App {
             .unwrap_or(caps.formats[0]);
 
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
             format,
             width: size.width.max(1),
             height: size.height.max(1),
@@ -240,112 +1114,18 @@ impl ApplicationHandler for App {
         };
         surface.configure(&device, &config);
 
-        let uniforms = self.compute_uniforms(config.width, config.height);
-        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("atoms-uniforms"),
-            contents: bytemuck::bytes_of(&uniforms),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("atoms-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("atoms-bg"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
-        });
-
-        self.refresh_instances();
-        let instance_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("atoms-instances"),
-            contents: bytemuck::cast_slice(&self.instances),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("atoms-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("atoms-pipeline-layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        let atom_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("atoms-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<AtomInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32],
-                }],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
-        let box_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("atoms-box-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_box"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_box"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::LineStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
+        let world = WorldRenderer::new(&device, format);
+        let egui_ctx = egui::Context::default();
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+        let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        let offscreen = create_offscreen_texture(&device, format, config.width, config.height);
 
         self.gpu = Some(GpuState {
             window,
@@ -353,17 +1133,76 @@ impl ApplicationHandler for App {
             device,
             queue,
             config,
-            uniform_buf,
-            bind_group,
-            instance_buf,
-            atom_pipeline,
-            box_pipeline,
+            world,
+            egui_ctx,
+            egui_state,
+            egui_renderer,
+            offscreen,
+            offscreen_size: (size.width.max(1), size.height.max(1)),
         });
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let consumed = if let Some(gpu) = self.gpu.as_mut() {
+            gpu.egui_state.on_window_event(&gpu.window, &event).consumed
+        } else {
+            false
+        };
+
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.config.width = size.width;
+                        gpu.config.height = size.height;
+                        gpu.surface.configure(&gpu.device, &gpu.config);
+                    }
+                }
+            }
+            WindowEvent::CursorMoved {
+                position: PhysicalPosition { x, y },
+                ..
+            } => {
+                let pos = [x as f32, y as f32];
+                if self.panning {
+                    if let Some(gpu) = self.gpu.as_ref() {
+                        let ppp = gpu.window.scale_factor() as f32;
+                        let panel_px = if self.ui_state.panel_open {
+                            315.0 * ppp
+                        } else {
+                            0.0
+                        };
+                        let sim_w = (gpu.config.width as f32 - panel_px).max(1.0);
+                        let sim_h = gpu.config.height as f32;
+                        let u = self.camera.uniforms(sim_w, sim_h, self.sim.config.box_size);
+                        let dx = pos[0] - self.last_pan_pos[0];
+                        let dy = pos[1] - self.last_pan_pos[1];
+                        self.camera.center[0] -= (dx / sim_w * 2.0 / u.scale[0]) as f64;
+                        self.camera.center[1] += (dy / sim_h * 2.0 / u.scale[1]) as f64;
+                    }
+                    self.last_pan_pos = pos;
+                }
+                self.cursor_pos = pos;
+            }
+            WindowEvent::MouseWheel { delta, .. } if !consumed => {
+                let y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y as f64,
+                    MouseScrollDelta::PixelDelta(p) => p.y / 60.0,
+                };
+                let factor = (1.12_f64).powf(y);
+                self.camera.zoom = (self.camera.zoom * factor).clamp(0.4, 8.0);
+            }
+            WindowEvent::MouseInput { state, button, .. } if !consumed => match button {
+                MouseButton::Left if state == ElementState::Pressed => {
+                    self.pick_atom();
+                }
+                MouseButton::Right | MouseButton::Middle => {
+                    self.panning = state == ElementState::Pressed;
+                    self.last_pan_pos = self.cursor_pos;
+                }
+                _ => {}
+            },
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
@@ -372,24 +1211,14 @@ impl ApplicationHandler for App {
                         ..
                     },
                 ..
-            } => match code {
+            } if !consumed => match code {
                 KeyCode::Escape => event_loop.exit(),
                 KeyCode::Space => self.paused = !self.paused,
-                KeyCode::KeyR => self.sim.reset(),
+                KeyCode::KeyR => self.ui_state.pending_reset = true,
+                KeyCode::KeyS => self.ui_state.pending_screenshot = true,
+                KeyCode::KeyP => self.ui_state.panel_open = !self.ui_state.panel_open,
                 _ => {}
             },
-            WindowEvent::Resized(size) => {
-                if size.width > 0 && size.height > 0 {
-                    let uniforms = self.compute_uniforms(size.width, size.height);
-                    if let Some(gpu) = self.gpu.as_mut() {
-                        gpu.config.width = size.width;
-                        gpu.config.height = size.height;
-                        gpu.surface.configure(&gpu.device, &gpu.config);
-                        gpu.queue
-                            .write_buffer(&gpu.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-                    }
-                }
-            }
             WindowEvent::RedrawRequested => {
                 self.render();
                 if let Some(gpu) = self.gpu.as_ref() {
@@ -401,27 +1230,56 @@ impl ApplicationHandler for App {
     }
 }
 
+fn parse_size(s: &str) -> Result<(u32, u32), Box<dyn std::error::Error>> {
+    let (w, h) = s.split_once('x').ok_or("size must be WxH, e.g. 1280x800")?;
+    Ok((w.parse()?, h.parse()?))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config_path: Option<PathBuf> = None;
+    let mut preset: Option<String> = None;
+    let mut set_overrides: Vec<String> = Vec::new();
+    let mut species_overrides: Vec<String> = Vec::new();
+    let mut dump_config_path: Option<PathBuf> = None;
     let mut periodic_override = false;
-    let mut count_override: Option<usize> = None;
+    let mut headless = false;
+    let mut steps: u64 = 3000;
+    let mut screenshot_path: Option<PathBuf> = None;
+    let mut size: (u32, u32) = (1280, 800);
+    let mut select_atom: Option<usize> = None;
+    let mut no_ui = false;
     let mut steps_per_frame: u64 = 4;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" => config_path = Some(PathBuf::from(args.next().ok_or("missing --config value")?)),
+            "--preset" => preset = Some(args.next().ok_or("missing --preset value")?),
+            "--set" => set_overrides.push(args.next().ok_or("missing --set key=value")?),
+            "--species" => species_overrides.push(args.next().ok_or("missing --species spec")?),
+            "--dump-config" => {
+                dump_config_path = Some(PathBuf::from(args.next().ok_or("missing --dump-config path")?))
+            }
             "--periodic" => periodic_override = true,
-            "--count" => count_override = Some(args.next().ok_or("missing --count value")?.parse()?),
+            "--headless" => headless = true,
+            "--steps" => steps = args.next().ok_or("missing --steps value")?.parse()?,
+            "--screenshot" => screenshot_path = Some(PathBuf::from(args.next().ok_or("missing --screenshot value")?)),
+            "--size" => size = parse_size(&args.next().ok_or("missing --size value")?)?,
+            "--select" => select_atom = Some(args.next().ok_or("missing --select value")?.parse()?),
+            "--no-ui" => no_ui = true,
             "--steps-per-frame" => {
-                steps_per_frame = args
-                    .next()
-                    .ok_or("missing --steps-per-frame value")?
-                    .parse()?
+                steps_per_frame = args.next().ok_or("missing --steps-per-frame value")?.parse()?
+            }
+            "--list-keys" => {
+                println!("{}", SimConfig::settable_keys_help());
+                return Ok(());
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: atoms-viewer [--config path] [--periodic] [--count N] [--steps-per-frame K]"
+                    "Usage: atoms-viewer [--config path | --preset organic|simple|repulsion]\n                    \
+                     [--set key=value ...] [--species SYMBOL:k=v,... ...] [--dump-config out.toml]\n                    \
+                     [--periodic] [--steps-per-frame K] [--list-keys]\n\
+                     Headless screenshot: atoms-viewer --headless [--steps N] --screenshot out.png [--size WxH] [--select ID] [--no-ui]"
                 );
                 return Ok(());
             }
@@ -429,24 +1287,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let mut cfg = match config_path {
-        Some(path) => SimConfig::from_toml_file(path)?,
-        None => SimConfig::default(),
+    let mut cfg = if let Some(path) = config_path {
+        SimConfig::from_toml_file(path)?
+    } else if let Some(name) = preset {
+        SimConfig::from_preset(&name).ok_or_else(|| format!("unknown preset: {name}"))?
+    } else {
+        SimConfig::default()
     };
-    if cfg.dimension != 2 {
-        return Err("atoms-viewer Prototype 1 currently renders 2D simulations (dimension = 2)".into());
-    }
     if periodic_override {
         cfg.boundary = BoundaryMode::Periodic;
     }
-    if let Some(c) = count_override {
-        cfg.particle_count = c;
+    for kv in &set_overrides {
+        cfg.apply_set(kv)?;
+    }
+    for spec in &species_overrides {
+        cfg.apply_species_spec(spec)?;
+    }
+    cfg.validate()?;
+    if let Some(path) = &dump_config_path {
+        cfg.write_toml_file(path)?;
+    }
+    if cfg.dimension != 2 {
+        return Err("atoms-viewer currently renders 2D simulations (dimension = 2)".into());
     }
 
     let sim = Simulation::new(cfg)?;
+
+    if headless || screenshot_path.is_some() {
+        let out = screenshot_path.unwrap_or_else(|| PathBuf::from("screenshots/headless.png"));
+        return render_headless_screenshot(sim, steps, &out, size.0, size.1, select_atom, !no_ui);
+    }
+
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App::new(sim, steps_per_frame.max(1));
+    let mut app = App::new(sim);
+    app.ui_state.steps_per_frame = steps_per_frame.max(1);
+    app.ui_state.selected_atom = select_atom;
     event_loop.run_app(&mut app)?;
     Ok(())
 }

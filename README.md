@@ -1,51 +1,62 @@
 # atoms
 
-Cross-platform 2D/3D particle and simplified molecular dynamics simulator written in **Rust + `wgpu`**.
+Cross-platform 2D/3D particle and simplified molecular dynamics simulator written in **Rust + `wgpu` + `egui`**.
 
-The long-term goal is a fast, programmable sandbox where simple, energy-conserving forces (short-range repulsion, bond-order valence, electronegativity / partial charges, medium-range electrostatics, and energy-balanced hot/cold walls) drive molecule formation and evolution — running both **graphically** (Linux Vulkan, Windows DirectX 12, future WebGPU) and **headlessly** with molecule tracking.
+The long-term goal is a fast, programmable sandbox where simple, energy-conserving forces (short-range repulsion, continuous bond-order valence, electronegativity / partial charges, medium-range electrostatics, and energy-balanced hot/cold walls) drive molecule formation and evolution — running both **graphically** (Linux Vulkan, Windows DirectX 12, future WebGPU) and **headlessly** with molecule tracking and autonomous PNG screenshots.
 
-## Prototype 1 (Current Scope)
+## Phase 2 (Current — `v0.2.0`)
 
-- **Core engine (`crates/atoms-core`)**: Pure Rust, `f64` precision, dimension-agnostic (`Vec3` supporting 2D now and 3D later), deterministic PRNG, **Velocity Verlet** symplectic integrator.
-- **Force model**: Smooth $C^2$-continuous soft-sphere repulsion only:
-  $$V(r) = \varepsilon \left(1 - \frac{r}{r_c}\right)^4 \quad (r < r_c)$$
-  Zero jump in potential, force, or curvature at the cutoff $r_c$ — preventing artificial energy blow-ups.
-- **Boundaries**: Soft reflective walls (default, exact energy conservation) or periodic box (exact energy + linear momentum conservation).
-- **Headless CLI (`crates/atoms-cli`)**: Runs fast without a window and prints kinetic energy, potential energy, total energy, relative drift, and total momentum (with optional CSV output).
-- **GPU Viewer (`crates/atoms-viewer`)**: Cross-platform `wgpu` + `winit` instanced 2D renderer showing atoms colored by kinetic speed in real time (`Space`: pause/resume, `R`: reset, `Esc`: quit).
+- **Core engine (`crates/atoms-core`)**:
+  - Pure Rust, `f64` precision, dimension-agnostic (`Vec3` 2D/3D), deterministic PRNG, symplectic **Velocity Verlet**.
+  - $O(N)$ flat **cell lists** for neighbor search (verified identical to brute-force within `1e-12`).
+  - **Exact conservative simplified chemistry** (all forces derived analytically from a single scalar potential and verified by finite-difference gradient tests):
+    1. **Core repulsion**: $C^2$-smooth soft-sphere repulsion $V_{\text{rep}}(r) = \varepsilon (1 - r / \sigma_{ij})^4$.
+    2. **Covalent bond-order well**: smooth quintic switching $b_{ij}(r) \in [0, 1]$, storing real negative binding energy $-D_{ij} b_{ij}$ inside the bond (even identical electronegative pairs like O–O stabilize!).
+    3. **Valence saturation penalty**: smooth over-coordination energy $\frac{k}{2} \max(0, C_i - V_i)^2$ limiting bonds (e.g. `H=1`, `O=2`, `C=4`).
+    4. **Dynamic electronegativity & electrostatics**: bond-induced partial charges $q_i = \sum_j \kappa_q (\chi_j - \chi_i) b_{ij}$ + smoothly cut-off Coulomb forces (with full chain-rule gradient!).
+  - **Molecule tracking**: **Union-Find** connected components and Hill-like formula census (`H2`, `HO`, `H2O`, `CO`, `CHO`, `CH2O`, ...).
+- **Headless CLI (`crates/atoms-cli`)**: Fast runner reporting `KE`, `PE_bond`, `PE_val`, `PE_elec`, `E_total`, `dE/E0`, bonds, molecule count, and top formulas (plus `--csv`).
+- **Interactive & Headless GPU Viewer (`crates/atoms-viewer`)**:
+  - Cross-platform `wgpu` + `egui` interface with **collapsible side panel** (Play/Pause/Step/Reset/Screenshot, presets, live energy breakdown & sparkline chart, molecule census, color mode `Species`/`Charge`/`Speed`, live force sliders, and **pair action-potential plot `V(r)`**).
+  - **Clickable atoms** (works paused or running!) open a floating **Inspector pop-up** with position, speed, `KE`, coordination `C/V`, partial charge `q`, active bonds, live effective **`V_eff(r)` potential curve** (showing how neighboring bonds shift the escape energy), and a **`Kick (+3.0 speed)`** button to test bond breaking.
+  - **Autonomous headless screenshots**: render world + full `egui` UI offscreen to PNG without opening a window!
+  - Controls: `Space` pause/resume • `R` reset • `S` save screenshot • `P` toggle side panel • `Esc` quit • Left-click inspect atom • Scroll zoom • Right-drag pan.
 
 ## Quick Start
 
 ```bash
-# Run physics conservation tests
+# Run physics gradient, cell-list, and conservation tests
 cargo test --release
 
-# Run headless simulation (prints energy & momentum diagnostics)
-cargo run --release -p atoms-cli -- --config config/default.toml --steps 10000 --report-every 1000
+# Run headless chemistry simulation with agent-friendly overrides & JSONL event log
+cargo run --release -p atoms-cli -- \
+  --preset organic --set valence_stiffness=10 --set initial_speed=1.1 \
+  --steps 4000 --report-every 2000 --format jsonl --log screenshots/run.jsonl
 
-# Run with periodic boundaries (verifies momentum conservation too)
-cargo run --release -p atoms-cli -- --periodic --steps 20000 --report-every 2000
+# Add/override a custom species and save the resolved TOML for reuse in the viewer
+cargo run --release -p atoms-cli -- \
+  --preset simple --species N:count=25,mass=2.2,radius=0.44,valence=3,chi=0.72,color=#b088ff \
+  --dump-config screenshots/custom.toml --steps 4000
 
-# Run real-time 2D GPU viewer
+# Discover all tunable CLI keys
+cargo run --release -p atoms-cli -- --list-keys
+
+# Run interactive 2D GUI viewer (also accepts --set, --species, --dump-config)
 cargo run --release -p atoms-viewer -- --config config/default.toml
+
+# Capture headless PNG screenshot (world + UI + optional inspected atom)
+cargo run --release -p atoms-viewer -- --headless --preset organic --steps 4000 --select 12 --screenshot screenshots/demo.png
 ```
 
-## Workspace Layout
+## Presets
 
-- `crates/atoms-core` — Physics engine, config schema, smooth force law, diagnostics (no graphics dependencies).
-- `crates/atoms-cli` — Headless runner and CSV logger.
-- `crates/atoms-viewer` — Real-time `wgpu` renderer decoupled from the core simulation.
-- `config/default.toml` — Default simulation parameters.
+- `organic` (default, `config/default.toml`): 160 atoms (`H×80`, `O×40`, `C×40`), bonds + valence + electrostatics.
+- `simple`: 140 atoms (`H×90`, `O×50`), two-species bonding and polarity.
+- `repulsion`: 100 identical atoms, smooth repulsion only (Prototype 1 baseline).
 
 ## Roadmap
 
-1. **Prototype 1 (done)**: Repulsion-only 2D collisions, Velocity Verlet `f64`, headless + `wgpu` viewer, energy & momentum checks.
-2. **Spatial indexing**: Cell lists / spatial hashing for $O(N)$ neighbor lookup.
-3. **Simplified chemistry**: Multiple atom species (mass, radius, max valence), bond-order attraction (Tersoff-inspired), electronegativity & partial charges (QEq/EEq), medium-range Coulomb forces.
-4. **Molecule tracking**: Union-Find connected components + Weisfeiler-Lehman / canonical graph hashing (`petgraph` / `graph-canon`).
-5. **Thermal gradient walls**: Hot wall + cold wall with strict zero-net-energy budget.
-6. **Scale-up & 3D**: Multi-core CPU (`rayon`), optional `wgpu` compute shaders, 3D camera & rendering.
-
-## Design Notes
-
-Project decisions, architecture notes, and open backlog items are tracked in `tazvault` (`Tech/Projects/atoms/` and `backlog/tasks/`).
+1. **Prototype 1 (done)**: Repulsion-only 2D collisions, Velocity Verlet `f64`, headless CLI + `wgpu` viewer.
+2. **Phase 2 (done)**: Cell lists, bond-order chemistry, valence limits, electronegativity/partial charges, Union-Find formulas, `egui` side panel, atom inspector, `V(r)`/`V_eff(r)` plots, live & headless screenshots.
+3. **Next (`TAZ-17`)**: Weisfeiler-Lehman / exact canonical molecule isomorphism (`petgraph`/`graph-canon`) + balanced hot/cold thermal gradient walls.
+4. **Scale-up & 3D (`TAZ-18`)**: 3D viewer, `rayon` multi-core CPU, optional `wgpu` compute shaders, Linux + Windows CI builds.

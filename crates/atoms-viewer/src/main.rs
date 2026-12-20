@@ -837,6 +837,7 @@ struct App {
     last_pan_pos: [f32; 2],
     last_diag: Diagnostics,
     last_sample_time: Instant,
+    exiting: bool,
     gpu: Option<GpuState>,
 }
 
@@ -858,6 +859,7 @@ impl App {
             last_pan_pos: [0.0, 0.0],
             last_diag: diag,
             last_sample_time: Instant::now(),
+            exiting: false,
             gpu: None,
         }
     }
@@ -1230,6 +1232,9 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if self.exiting || event_loop.exiting() {
+            return;
+        }
         let consumed = if let Some(gpu) = self.gpu.as_mut() {
             gpu.egui_state.on_window_event(&gpu.window, &event).consumed
         } else {
@@ -1237,7 +1242,12 @@ impl ApplicationHandler for App {
         };
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.exiting = true;
+                event_loop.set_control_flow(ControlFlow::Wait);
+                self.gpu = None;
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
                     if let Some(gpu) = self.gpu.as_mut() {
@@ -1299,7 +1309,12 @@ impl ApplicationHandler for App {
                     },
                 ..
             } if !consumed => match code {
-                KeyCode::Escape => event_loop.exit(),
+                KeyCode::Escape => {
+                    self.exiting = true;
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                    self.gpu = None;
+                    event_loop.exit();
+                }
                 KeyCode::Space => self.paused = !self.paused,
                 KeyCode::KeyR => self.ui_state.pending_reset = true,
                 KeyCode::KeyS => self.ui_state.pending_screenshot = true,
@@ -1307,9 +1322,14 @@ impl ApplicationHandler for App {
                 _ => {}
             },
             WindowEvent::RedrawRequested => {
+                if self.exiting || event_loop.exiting() {
+                    return;
+                }
                 self.render();
-                if let Some(gpu) = self.gpu.as_ref() {
-                    gpu.window.request_redraw();
+                if !self.exiting && !event_loop.exiting() {
+                    if let Some(gpu) = self.gpu.as_ref() {
+                        gpu.window.request_redraw();
+                    }
                 }
             }
             _ => {}

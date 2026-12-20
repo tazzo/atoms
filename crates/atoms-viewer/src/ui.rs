@@ -133,7 +133,7 @@ pub fn build_ui(
                         ui.heading(RichText::new("atoms").strong().color(Color32::from_rgb(120, 200, 250)));
                         ui.label(RichText::new("v0.2").small().weak());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("×").on_hover_text("Hide panel").clicked() {
+                            if ui.small_button("Hide »").on_hover_text("Hide side panel (P to toggle)").clicked() {
                                 ui_state.panel_open = false;
                             }
                         });

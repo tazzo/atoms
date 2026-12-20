@@ -44,8 +44,11 @@ cargo run --release -p atoms-cli -- --list-keys
 # Run interactive 2D GUI viewer (also accepts --set, --species, --dump-config)
 cargo run --release -p atoms-viewer -- --config config/default.toml
 
-# Capture headless PNG screenshot (world + UI + optional inspected atom)
-cargo run --release -p atoms-viewer -- --headless --preset organic --steps 4000 --select 12 --screenshot screenshots/demo.png
+# Capture headless PNG screenshots of ANY UI state (menus, pop-ups, zoom, colors)
+cargo run --release -p atoms-viewer -- --headless --preset organic --steps 4000 --forces-open --scroll-panel 360 --plot O,O --screenshot screenshots/ui-forces-open.png
+cargo run --release -p atoms-viewer -- --headless --preset organic --steps 4000 --scroll-panel 360 --open-combo sp_b --screenshot screenshots/ui-combo-open.png
+cargo run --release -p atoms-viewer -- --headless --preset organic --steps 4000 --select auto --focus-selected --zoom 3.0 --color charge --inspector-pos 18,18 --screenshot screenshots/ui-zoomed-inspector.png
+cargo run --release -p atoms-viewer -- --headless --preset organic --steps 4000 --panel closed --select auto --inspector-pos 18,48 --screenshot screenshots/ui-panel-closed.png
 ```
 
 ## Presets

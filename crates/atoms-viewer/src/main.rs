@@ -575,33 +575,93 @@ fn save_texture_to_png(
     Ok(())
 }
 
-fn render_headless_screenshot(
-    mut sim: Simulation,
+struct ShotOptions {
     steps: u64,
-    out_path: &Path,
+    out_path: PathBuf,
     width: u32,
     height: u32,
-    select_atom: Option<usize>,
-    show_ui: bool,
+    select_atom: Option<SelectTarget>,
+    panel_open: bool,
+    forces_open: bool,
+    panel_scroll_y: Option<f32>,
+    inspector_pos: Option<[f32; 2]>,
+    color_mode: ColorMode,
+    show_bonds: bool,
+    plot_pair: Option<(String, String)>,
+    open_combo: Option<String>,
+    zoom: f64,
+    pan: Option<[f64; 2]>,
+    focus_selected: bool,
+    kick: Option<(usize, f64)>,
+}
+
+#[derive(Clone, Debug)]
+enum SelectTarget {
+    Index(usize),
+    Auto,
+}
+
+fn resolve_select_target(sim: &Simulation, target: Option<&SelectTarget>) -> Option<usize> {
+    match target? {
+        SelectTarget::Index(i) => (*i < sim.particles.len()).then_some(*i),
+        SelectTarget::Auto => {
+            // Pick the atom with highest coordination (most interesting bonded environment!).
+            sim.particles
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    a.coordination
+                        .partial_cmp(&b.coordination)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+        }
+    }
+}
+
+fn render_headless_screenshot(
+    mut sim: Simulation,
+    opts: ShotOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut ui_state = UiState::new();
-    ui_state.panel_open = show_ui;
-    ui_state.selected_atom = select_atom;
+    ui_state.panel_open = opts.panel_open;
+    ui_state.forces_open = opts.forces_open;
+    ui_state.panel_scroll_y = opts.panel_scroll_y;
+    ui_state.inspector_pos = opts.inspector_pos;
+    ui_state.color_mode = opts.color_mode;
+    ui_state.show_bonds = opts.show_bonds;
+    ui_state.open_combo = opts.open_combo.clone();
+
+    if let Some((sym_a, sym_b)) = &opts.plot_pair {
+        if let Some(ia) = sim.config.species.iter().position(|s| &s.symbol == sym_a) {
+            ui_state.plot_species_a = ia;
+        }
+        if let Some(ib) = sim.config.species.iter().position(|s| &s.symbol == sym_b) {
+            ui_state.plot_species_b = ib;
+        }
+    }
 
     // Sample energy history along the run so the sparkline is populated!
     let samples = 60u64;
-    let chunk = (steps / samples).max(1);
+    let chunk = (opts.steps / samples).max(1);
     let mut done = 0u64;
     let d0 = sim.diagnostics();
     ui_state.push_energy(&d0);
-    while done < steps {
-        let s = chunk.min(steps - done);
+    while done < opts.steps {
+        let s = chunk.min(opts.steps - done);
         sim.step_n(s);
         done += s;
         let d = sim.diagnostics();
         ui_state.push_energy(&d);
     }
+
+    if let Some((id, dv)) = opts.kick {
+        sim.kick_particle(id, dv);
+        ui_state.status_message = Some((format!("Kicked atom #{id} (+{dv:.1})"), Instant::now()));
+    }
+
     let diag = sim.diagnostics();
+    ui_state.selected_atom = resolve_select_target(&sim, opts.select_atom.as_ref());
 
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -625,8 +685,8 @@ fn render_headless_screenshot(
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("headless-target"),
         size: wgpu::Extent3d {
-            width,
-            height,
+            width: opts.width,
+            height: opts.height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -639,9 +699,22 @@ fn render_headless_screenshot(
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
     let mut world = WorldRenderer::new(&device, format);
-    let camera = Camera2D::new(sim.config.box_size);
-    let sim_width = if show_ui { width.saturating_sub(320) } else { width };
-    let uniforms = camera.uniforms(sim_width as f32, height as f32, sim.config.box_size);
+    let mut camera = Camera2D::new(sim.config.box_size);
+    camera.zoom = opts.zoom.clamp(0.4, 10.0);
+    if let Some(pan) = opts.pan {
+        camera.center = pan;
+    } else if opts.focus_selected {
+        if let Some(idx) = ui_state.selected_atom {
+            let p = sim.particles[idx].pos;
+            camera.center = [p.x, p.y];
+        }
+    }
+    let sim_width = if opts.panel_open {
+        opts.width.saturating_sub(320)
+    } else {
+        opts.width
+    };
+    let uniforms = camera.uniforms(sim_width as f32, opts.height as f32, sim.config.box_size);
 
     let mut atom_inst = Vec::new();
     let mut bond_inst = Vec::new();
@@ -654,27 +727,32 @@ fn render_headless_screenshot(
     world.encode(
         &mut encoder,
         &view,
-        [0, 0, sim_width, height],
+        [0, 0, sim_width, opts.height],
         atom_inst.len() as u32,
         bond_inst.len() as u32,
         true,
     );
 
-    if show_ui {
+    if opts.panel_open || ui_state.selected_atom.is_some() {
         let egui_ctx = egui::Context::default();
+        // Disable fade-in animations so windows, collapsible headers & popups render at crisp 100% state.
+        egui_ctx.style_mut(|s| s.animation_time = 0.0);
         let mut egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
         let mut paused = true;
-        // Run two layout passes, uploading texture deltas on EVERY pass so the font atlas is never dropped!
+        // Run three layout passes (for ScrollArea offset + CollapsingHeader + ComboBox popups),
+        // uploading texture deltas on EVERY pass so the font atlas is never dropped!
         let mut full_output = egui::FullOutput::default();
-        for _ in 0..2 {
+        for pass_i in 0..3 {
             let raw_input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(width as f32, height as f32),
+                    egui::vec2(opts.width as f32, opts.height as f32),
                 )),
+                time: Some(pass_i as f64 * 0.5),
                 ..Default::default()
             };
             full_output = egui_ctx.run(raw_input, |ctx| {
+                ctx.style_mut(|s| s.animation_time = 0.0);
                 build_ui(ctx, &mut sim, &diag, &mut paused, &mut ui_state);
             });
             for (id, delta) in &full_output.textures_delta.set {
@@ -683,7 +761,7 @@ fn render_headless_screenshot(
         }
         let clipped = egui_ctx.tessellate(full_output.shapes, 1.0);
         let screen_desc = ScreenDescriptor {
-            size_in_pixels: [width, height],
+            size_in_pixels: [opts.width, opts.height],
             pixels_per_point: 1.0,
         };
         egui_renderer.update_buffers(&device, &queue, &mut encoder, &clipped, &screen_desc);
@@ -710,18 +788,19 @@ fn render_headless_screenshot(
     }
 
     queue.submit(Some(encoder.finish()));
-    save_texture_to_png(&device, &queue, &texture, width, height, false, out_path)?;
+    save_texture_to_png(&device, &queue, &texture, opts.width, opts.height, false, &opts.out_path)?;
 
     println!(
-        "saved screenshot {} ({}x{}) | step={} | N={} | bonds={} (drawn={}) | mols={} | E={:.3} (dE/E0={:+.2e})",
-        out_path.display(),
-        width,
-        height,
+        "saved screenshot {} ({}x{}) | step={} | N={} | bonds={} (drawn={}) | mols={} | selected={:?} | E={:.3} (dE/E0={:+.2e})",
+        opts.out_path.display(),
+        opts.width,
+        opts.height,
         diag.step,
         sim.particles.len(),
         diag.bond_count,
         bond_inst.len(),
         diag.molecules.bonded_molecules,
+        ui_state.selected_atom,
         diag.energy.total(),
         diag.energy_drift_rel
     );
@@ -1235,6 +1314,16 @@ fn parse_size(s: &str) -> Result<(u32, u32), Box<dyn std::error::Error>> {
     Ok((w.parse()?, h.parse()?))
 }
 
+fn parse_pair_f32(s: &str) -> Result<[f32; 2], Box<dyn std::error::Error>> {
+    let (a, b) = s.split_once(',').ok_or("expected X,Y")?;
+    Ok([a.trim().parse()?, b.trim().parse()?])
+}
+
+fn parse_pair_f64(s: &str) -> Result<[f64; 2], Box<dyn std::error::Error>> {
+    let (a, b) = s.split_once(',').ok_or("expected X,Y")?;
+    Ok([a.trim().parse()?, b.trim().parse()?])
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config_path: Option<PathBuf> = None;
     let mut preset: Option<String> = None;
@@ -1246,8 +1335,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut steps: u64 = 3000;
     let mut screenshot_path: Option<PathBuf> = None;
     let mut size: (u32, u32) = (1280, 800);
-    let mut select_atom: Option<usize> = None;
-    let mut no_ui = false;
+    let mut select_atom: Option<SelectTarget> = None;
+    let mut panel_open = true;
+    let mut forces_open = false;
+    let mut panel_scroll_y: Option<f32> = None;
+    let mut inspector_pos: Option<[f32; 2]> = None;
+    let mut color_mode = ColorMode::Species;
+    let mut show_bonds = true;
+    let mut plot_pair: Option<(String, String)> = None;
+    let mut open_combo: Option<String> = None;
+    let mut zoom: f64 = 1.0;
+    let mut pan: Option<[f64; 2]> = None;
+    let mut focus_selected = false;
+    let mut kick: Option<(usize, f64)> = None;
     let mut steps_per_frame: u64 = 4;
 
     let mut args = env::args().skip(1);
@@ -1265,10 +1365,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--steps" => steps = args.next().ok_or("missing --steps value")?.parse()?,
             "--screenshot" => screenshot_path = Some(PathBuf::from(args.next().ok_or("missing --screenshot value")?)),
             "--size" => size = parse_size(&args.next().ok_or("missing --size value")?)?,
-            "--select" => select_atom = Some(args.next().ok_or("missing --select value")?.parse()?),
-            "--no-ui" => no_ui = true,
+            "--select" => {
+                let v = args.next().ok_or("missing --select value")?;
+                select_atom = Some(if v == "auto" {
+                    SelectTarget::Auto
+                } else {
+                    SelectTarget::Index(v.parse()?)
+                });
+            }
+            "--no-ui" => panel_open = false,
+            "--panel" => {
+                panel_open = match args.next().ok_or("missing --panel value")?.as_str() {
+                    "open" | "on" | "true" => true,
+                    "closed" | "off" | "false" => false,
+                    other => return Err(format!("invalid --panel '{other}' (open|closed)").into()),
+                }
+            }
+            "--forces-open" => forces_open = true,
+            "--scroll-panel" => panel_scroll_y = Some(args.next().ok_or("missing --scroll-panel value")?.parse()?),
+            "--inspector-pos" => inspector_pos = Some(parse_pair_f32(&args.next().ok_or("missing --inspector-pos X,Y")?)?),
+            "--color" => {
+                color_mode = match args.next().ok_or("missing --color value")?.as_str() {
+                    "species" => ColorMode::Species,
+                    "charge" => ColorMode::Charge,
+                    "speed" => ColorMode::Speed,
+                    other => return Err(format!("invalid --color '{other}' (species|charge|speed)").into()),
+                }
+            }
+            "--no-bonds" => show_bonds = false,
+            "--plot" => {
+                let v = args.next().ok_or("missing --plot A,B")?;
+                let (a, b) = v.split_once(',').ok_or("--plot must be A,B e.g. H,O")?;
+                plot_pair = Some((a.trim().to_string(), b.trim().to_string()));
+            }
+            "--open-combo" => {
+                let v = args.next().ok_or("missing --open-combo sp_a|sp_b")?;
+                open_combo = Some(v);
+            }
+            "--zoom" => zoom = args.next().ok_or("missing --zoom value")?.parse()?,
+            "--pan" => pan = Some(parse_pair_f64(&args.next().ok_or("missing --pan X,Y")?)?),
+            "--focus-selected" => focus_selected = true,
+            "--kick" => {
+                let v = args.next().ok_or("missing --kick ID,SPEED")?;
+                let (id, dv) = v.split_once(',').ok_or("--kick must be ID,SPEED")?;
+                kick = Some((id.trim().parse()?, dv.trim().parse()?));
+            }
             "--steps-per-frame" => {
-                steps_per_frame = args.next().ok_or("missing --steps-per-frame value")?.parse()?
+                steps_per_frame = args
+                    .next()
+                    .ok_or("missing --steps-per-frame value")?
+                    .parse()?
             }
             "--list-keys" => {
                 println!("{}", SimConfig::settable_keys_help());
@@ -1279,7 +1425,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "Usage: atoms-viewer [--config path | --preset organic|simple|repulsion]\n                    \
                      [--set key=value ...] [--species SYMBOL:k=v,... ...] [--dump-config out.toml]\n                    \
                      [--periodic] [--steps-per-frame K] [--list-keys]\n\
-                     Headless screenshot: atoms-viewer --headless [--steps N] --screenshot out.png [--size WxH] [--select ID] [--no-ui]"
+                     UI / Screenshot control:\n                    \
+                     --headless [--steps N] --screenshot out.png [--size WxH]\n                    \
+                     [--panel open|closed | --no-ui] [--forces-open] [--scroll-panel Y]\n                    \
+                     [--color species|charge|speed] [--no-bonds] [--plot A,B] [--open-combo sp_a|sp_b]\n                    \
+                     [--select ID|auto] [--inspector-pos X,Y] [--zoom F] [--pan X,Y | --focus-selected]\n                    \
+                     [--kick ID,SPEED]"
                 );
                 return Ok(());
             }
@@ -1315,14 +1466,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if headless || screenshot_path.is_some() {
         let out = screenshot_path.unwrap_or_else(|| PathBuf::from("screenshots/headless.png"));
-        return render_headless_screenshot(sim, steps, &out, size.0, size.1, select_atom, !no_ui);
+        return render_headless_screenshot(
+            sim,
+            ShotOptions {
+                steps,
+                out_path: out,
+                width: size.0,
+                height: size.1,
+                select_atom,
+                panel_open,
+                forces_open,
+                panel_scroll_y,
+                inspector_pos,
+                color_mode,
+                show_bonds,
+                plot_pair,
+                open_combo,
+                zoom,
+                pan,
+                focus_selected,
+                kick,
+            },
+        );
     }
 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App::new(sim);
     app.ui_state.steps_per_frame = steps_per_frame.max(1);
-    app.ui_state.selected_atom = select_atom;
+    app.ui_state.panel_open = panel_open;
+    app.ui_state.forces_open = forces_open;
+    app.ui_state.panel_scroll_y = panel_scroll_y;
+    app.ui_state.inspector_pos = inspector_pos;
+    app.ui_state.color_mode = color_mode;
+    app.ui_state.show_bonds = show_bonds;
+    app.ui_state.selected_atom = resolve_select_target(&app.sim, select_atom.as_ref());
+    app.camera.zoom = zoom.clamp(0.4, 10.0);
+    if let Some(p) = pan {
+        app.camera.center = p;
+    } else if focus_selected {
+        if let Some(idx) = app.ui_state.selected_atom {
+            let p = app.sim.particles[idx].pos;
+            app.camera.center = [p.x, p.y];
+        }
+    }
     event_loop.run_app(&mut app)?;
     Ok(())
 }

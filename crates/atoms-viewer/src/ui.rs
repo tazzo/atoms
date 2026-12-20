@@ -20,11 +20,15 @@ pub struct EnergySample {
 
 pub struct UiState {
     pub panel_open: bool,
+    pub forces_open: bool,
+    pub panel_scroll_y: Option<f32>,
+    pub inspector_pos: Option<[f32; 2]>,
     pub color_mode: ColorMode,
     pub show_bonds: bool,
     pub selected_atom: Option<usize>,
     pub plot_species_a: usize,
     pub plot_species_b: usize,
+    pub open_combo: Option<String>,
     pub steps_per_frame: u64,
     pub energy_history: VecDeque<EnergySample>,
     pub pending_preset: Option<&'static str>,
@@ -39,11 +43,15 @@ impl UiState {
     pub fn new() -> Self {
         Self {
             panel_open: true,
+            forces_open: false,
+            panel_scroll_y: None,
+            inspector_pos: None,
             color_mode: ColorMode::Species,
             show_bonds: true,
             selected_atom: None,
             plot_species_a: 0,
             plot_species_b: 1,
+            open_combo: None,
             steps_per_frame: 4,
             energy_history: VecDeque::with_capacity(240),
             pending_preset: None,
@@ -112,7 +120,11 @@ pub fn build_ui(
             .default_width(305.0)
             .resizable(true)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let mut scroll = egui::ScrollArea::vertical();
+                if let Some(y) = ui_state.panel_scroll_y {
+                    scroll = scroll.vertical_scroll_offset(y);
+                }
+                scroll.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.heading(RichText::new("atoms").strong().color(Color32::from_rgb(120, 200, 250)));
                         ui.label(RichText::new("v0.2").small().weak());
@@ -282,7 +294,9 @@ pub fn build_ui(
                     ui.separator();
 
                     // Force Parameters
-                    ui.collapsing(RichText::new("Forces & Parameters").strong(), |ui| {
+                    let forces_header = egui::CollapsingHeader::new(RichText::new("Forces & Parameters").strong())
+                        .open(if ui_state.forces_open { Some(true) } else { None });
+                    forces_header.show(ui, |ui| {
                         let mut changed = false;
                         changed |= ui.checkbox(&mut sim.config.forces.enable_bonds, "Enable covalent bonds").changed();
                         changed |= ui.checkbox(&mut sim.config.forces.enable_electrostatics, "Enable electrostatics (χ)").changed();
@@ -309,12 +323,25 @@ pub fn build_ui(
                             sim.apply_live_config();
                         }
                     });
+                    // Clear one-shot forced open so interactive clicks can toggle it afterward.
+                    if ui_state.forces_open && ctx.input(|i| i.pointer.any_click()) {
+                        ui_state.forces_open = false;
+                    }
 
                     ui.separator();
 
                     // Pair potential curve viewer
                     ui.label(RichText::new("Action Potential V(r)").strong());
                     ui.horizontal(|ui| {
+                        let sp_a_id = ui.make_persistent_id(egui::Id::new("sp_a"));
+                        let sp_b_id = ui.make_persistent_id(egui::Id::new("sp_b"));
+                        if let Some(target) = ui_state.open_combo.take() {
+                            match target.as_str() {
+                                "sp_a" => ui.memory_mut(|m| m.open_popup(sp_a_id.with("popup"))),
+                                "sp_b" => ui.memory_mut(|m| m.open_popup(sp_b_id.with("popup"))),
+                                _ => {}
+                            }
+                        }
                         egui::ComboBox::from_id_salt("sp_a")
                             .width(60.0)
                             .selected_text(&sim.config.species[ui_state.plot_species_a].symbol)
@@ -383,12 +410,16 @@ pub fn build_ui(
                 })
                 .collect();
 
-            egui::Window::new(format!("Atom #{atom_idx} — {} ({})", sp.symbol, sp.name))
+            let mut win = egui::Window::new(format!("Atom #{atom_idx} — {} ({})", sp.symbol, sp.name))
                 .open(&mut open)
-                .default_pos(Pos2::new(16.0, 16.0))
                 .default_width(290.0)
-                .resizable(false)
-                .show(ctx, |ui| {
+                .resizable(false);
+            if let Some([ix, iy]) = ui_state.inspector_pos {
+                win = win.fixed_pos(Pos2::new(ix, iy));
+            } else {
+                win = win.default_pos(Pos2::new(16.0, 16.0));
+            }
+            win.show(ctx, |ui| {
                     egui::Grid::new("atom_grid").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
                         ui.label("Position");
                         ui.monospace(format!("({:.2}, {:.2})", p.pos.x, p.pos.y));

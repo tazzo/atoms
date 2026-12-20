@@ -1,55 +1,65 @@
-# Default configuration for Phase 2 (2D simplified chemistry: H + O + C)
+# Default configuration for Phase 2 (2D CHON simplified chemistry: H + O + N + C)
 # Run with: atoms-viewer --config config/default.toml
 
 dimension = 2
 seed = 42
-box_size = [34.0, 34.0, 34.0]
-dt = 0.004
-initial_speed = 1.6
+box_size = [36.0, 36.0, 36.0]
+dt = 0.0025
+initial_speed = 0.55
 boundary = "soft_walls"
 
 [wall]
-epsilon = 16.0
+epsilon = 20.0
 cutoff = 1.1
 
 [forces]
 enable_bonds = true
 enable_electrostatics = true
-repulsion_epsilon = 14.0
-bond_depth = 3.2
-bond_outer = 0.95
-valence_stiffness = 6.0
-elec_strength = 2.2
+repulsion_epsilon = 24.0
+bond_depth = 5.5
+bond_outer = 0.85
+valence_stiffness = 16.0
+elec_strength = 3.0
 charge_transfer = 0.55
 elec_softening = 0.65
 elec_cutoff = 6.5
 
 [[species]]
 symbol = "H"
-name = "Donor (1-bond)"
+name = "Hydrogen (1-bond)"
 mass = 1.0
-radius = 0.38
+radius = 0.36
 max_valence = 1.0
-electronegativity = 0.2
+electronegativity = 0.20
 color = [0.68, 0.88, 0.98]
-count = 80
+count = 84
 
 [[species]]
 symbol = "O"
-name = "Acceptor (2-bond)"
+name = "Oxygen (2-bond)"
 mass = 2.4
-radius = 0.46
+radius = 0.45
 max_valence = 2.0
 electronegativity = 0.85
 color = [0.95, 0.38, 0.34]
-count = 40
+count = 36
+
+[[species]]
+symbol = "N"
+name = "Nitrogen (3-bond)"
+mass = 2.1
+radius = 0.44
+max_valence = 3.0
+electronegativity = 0.72
+color = [0.69, 0.53, 1.00]
+count = 30
 
 [[species]]
 symbol = "C"
-name = "Builder (4-bond)"
+name = "Carbon (4-bond)"
 mass = 2.0
-radius = 0.48
+radius = 0.47
 max_valence = 4.0
-electronegativity = 0.5
+electronegativity = 0.50
 color = [0.34, 0.82, 0.62]
-count = 40
+count = 30

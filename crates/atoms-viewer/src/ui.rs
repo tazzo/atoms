@@ -36,6 +36,7 @@ pub struct UiState {
     pub pending_step_once: bool,
     pub pending_screenshot: bool,
     pub pending_kick: Option<(usize, f64)>,
+    pub pending_scale_vel: Option<f64>,
     pub status_message: Option<(String, std::time::Instant)>,
 }
 
@@ -59,6 +60,7 @@ impl UiState {
             pending_step_once: false,
             pending_screenshot: false,
             pending_kick: None,
+            pending_scale_vel: None,
             status_message: None,
         }
     }
@@ -174,7 +176,7 @@ pub fn build_ui(
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Preset:").weak());
-                        if ui.small_button("Organic (H+O+C)").clicked() {
+                        if ui.small_button("Organic (CHON)").clicked() {
                             ui_state.pending_preset = Some("organic");
                         }
                         if ui.small_button("Simple (H+O)").clicked() {
@@ -184,6 +186,28 @@ pub fn build_ui(
                             ui_state.pending_preset = Some("repulsion");
                         }
                     });
+
+                    // Explicit thermal controls (pure NVE by default!)
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(format!("T={:.2}", sim.temperature()));
+                        if ui.small_button("❄ Cool").on_hover_text("Remove 30% kinetic heat (rebaselines E0)").clicked() {
+                            ui_state.pending_scale_vel = Some(0.8367);
+                        }
+                        if ui.small_button("🔥 Heat").on_hover_text("Add 40% kinetic heat (rebaselines E0)").clicked() {
+                            ui_state.pending_scale_vel = Some(1.1832);
+                        }
+                        let mut use_bath = sim.thermostat_temp.is_some();
+                        if ui.checkbox(&mut use_bath, "Bath").on_hover_text("Optional external thermostat (OFF = pure NVE)").changed() {
+                            sim.thermostat_temp = if use_bath { Some(0.45) } else { None };
+                            if !use_bath {
+                                sim.rebaseline();
+                            }
+                        }
+                    });
+                    if let Some(target_t) = sim.thermostat_temp.as_mut() {
+                        ui.add(egui::Slider::new(target_t, 0.05..=3.0).text("Target T"));
+                    }
 
                     if let Some((msg, when)) = &ui_state.status_message {
                         if when.elapsed().as_secs() < 4 {

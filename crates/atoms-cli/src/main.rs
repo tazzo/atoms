@@ -161,6 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut log_path: Option<PathBuf> = None;
     let mut periodic_override = false;
     let mut dim_override: Option<u8> = None;
+    let mut thermostat_temp: Option<f64> = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -186,6 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--log" => log_path = Some(PathBuf::from(args.next().ok_or("missing --log value")?)),
             "--periodic" => periodic_override = true,
             "--dim" => dim_override = Some(args.next().ok_or("missing --dim value")?.parse()?),
+            "--temp" => thermostat_temp = Some(args.next().ok_or("missing --temp value")?.parse()?),
             "--list-keys" => {
                 println!("{}", SimConfig::settable_keys_help());
                 return Ok(());
@@ -234,6 +236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut sim = Simulation::new(cfg.clone())?;
+    sim.thermostat_temp = thermostat_temp;
     let mut csv_writer = if let Some(path) = csv_path {
         let mut w = BufWriter::new(File::create(path)?);
         writeln!(

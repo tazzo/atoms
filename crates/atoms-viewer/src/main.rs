@@ -593,6 +593,7 @@ struct ShotOptions {
     pan: Option<[f64; 2]>,
     focus_selected: bool,
     kick: Option<(usize, f64)>,
+    thermostat_temp: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -631,6 +632,7 @@ fn render_headless_screenshot(
     ui_state.color_mode = opts.color_mode;
     ui_state.show_bonds = opts.show_bonds;
     ui_state.open_combo = opts.open_combo.clone();
+    sim.thermostat_temp = opts.thermostat_temp;
 
     if let Some((sym_a, sym_b)) = &opts.plot_pair {
         if let Some(ia) = sim.config.species.iter().position(|s| &s.symbol == sym_a) {
@@ -891,6 +893,12 @@ impl App {
             self.sim.kick_particle(idx, dv);
             self.last_diag = self.sim.diagnostics();
             self.ui_state.status_message = Some((format!("Kicked atom #{idx} (+{dv:.1})"), Instant::now()));
+        }
+        if let Some(factor) = self.ui_state.pending_scale_vel.take() {
+            self.sim.scale_velocities(factor);
+            self.last_diag = self.sim.diagnostics();
+            let pct = ((factor * factor - 1.0) * 100.0).round();
+            self.ui_state.status_message = Some((format!("Heat adjusted ({pct:+.0}% KE, E0 reset)"), Instant::now()));
         }
     }
 
@@ -1348,6 +1356,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pan: Option<[f64; 2]> = None;
     let mut focus_selected = false;
     let mut kick: Option<(usize, f64)> = None;
+    let mut thermostat_temp: Option<f64> = None;
     let mut steps_per_frame: u64 = 4;
 
     let mut args = env::args().skip(1);
@@ -1410,6 +1419,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let (id, dv) = v.split_once(',').ok_or("--kick must be ID,SPEED")?;
                 kick = Some((id.trim().parse()?, dv.trim().parse()?));
             }
+            "--temp" => thermostat_temp = Some(args.next().ok_or("missing --temp value")?.parse()?),
             "--steps-per-frame" => {
                 steps_per_frame = args
                     .next()
@@ -1486,6 +1496,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pan,
                 focus_selected,
                 kick,
+                thermostat_temp,
             },
         );
     }
@@ -1493,6 +1504,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App::new(sim);
+    app.sim.thermostat_temp = thermostat_temp;
     app.ui_state.steps_per_frame = steps_per_frame.max(1);
     app.ui_state.panel_open = panel_open;
     app.ui_state.forces_open = forces_open;

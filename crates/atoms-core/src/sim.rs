@@ -86,7 +86,12 @@ pub struct Simulation {
     pub time: f64,
     pub energy: EnergyBreakdown,
     initial_energy: f64,
+    energy_scale: f64,
     initial_momentum: Vec3,
+    /// Optional external Berendsen-style thermostat target temperature (None = pure NVE).
+    pub thermostat_temp: Option<f64>,
+    /// Thermostat relaxation rate in [0, 1] applied gently per step when enabled.
+    pub thermostat_rate: f64,
     cell_list: CellList,
     uf: UnionFind,
     pos_scratch: Vec<[f64; 3]>,
@@ -110,7 +115,10 @@ impl Simulation {
             time: 0.0,
             energy: EnergyBreakdown::default(),
             initial_energy: 0.0,
+            energy_scale: 1.0,
             initial_momentum: Vec3::ZERO,
+            thermostat_temp: None,
+            thermostat_rate: 0.008,
             cell_list: CellList::new(),
             uf: UnionFind::new(n),
             pos_scratch: Vec::with_capacity(n),
@@ -144,7 +152,28 @@ impl Simulation {
     pub fn rebaseline(&mut self) {
         self.energy.kinetic = self.kinetic_energy();
         self.initial_energy = self.energy.total();
+        self.energy_scale = self.initial_energy.abs().max(self.energy.kinetic).max(1.0);
         self.initial_momentum = self.total_momentum();
+    }
+
+    /// Instantaneous kinetic temperature proxy: T = 2 * KE / (dim * N).
+    pub fn temperature(&self) -> f64 {
+        let n = self.particles.len().max(1) as f64;
+        let dof = self.config.dimension as f64 * n;
+        2.0 * self.kinetic_energy() / dof
+    }
+
+    /// Explicitly rescale all velocities (e.g. vent exothermic bonding heat or heat up).
+    /// Rebaselines NVE energy reference so subsequent drift reflects pure integration error.
+    pub fn scale_velocities(&mut self, factor: f64) {
+        let f = factor.max(0.0);
+        for p in &mut self.particles {
+            p.vel = p.vel * f;
+            if self.config.dimension == 2 {
+                p.vel.zero_z();
+            }
+        }
+        self.rebaseline();
     }
 
     /// Inject a velocity impulse onto one particle to test bond breaking interactively.
@@ -197,6 +226,20 @@ impl Simulation {
             p.vel += p.acc * half_dt;
             if is_2d {
                 p.vel.zero_z();
+            }
+        }
+
+        // Optional explicit external thermostat (OFF by default so NVE stays strictly exact).
+        if let Some(target_t) = self.thermostat_temp {
+            let t_now = self.temperature();
+            if t_now > 1e-10 {
+                let target = target_t.max(0.01);
+                let lambda = (1.0 + self.thermostat_rate * (target / t_now - 1.0))
+                    .max(0.5)
+                    .sqrt();
+                for p in &mut self.particles {
+                    p.vel = p.vel * lambda;
+                }
             }
         }
 
@@ -502,11 +545,7 @@ impl Simulation {
     pub fn diagnostics(&mut self) -> Diagnostics {
         self.energy.kinetic = self.kinetic_energy();
         let total = self.energy.total();
-        let drift_rel = if self.initial_energy.abs() > 1e-12 {
-            (total - self.initial_energy) / self.initial_energy.abs()
-        } else {
-            total - self.initial_energy
-        };
+        let drift_rel = (total - self.initial_energy) / self.energy_scale;
         let momentum = self.total_momentum();
         let momentum_drift = (momentum - self.initial_momentum).norm();
         let max_speed = self
@@ -694,9 +733,10 @@ mod tests {
         let mut cfg = SimConfig::organic_soup();
         cfg.box_size = [10.0, 10.0, 10.0];
         cfg.boundary = BoundaryMode::SoftWalls;
-        cfg.species[0].count = 3;
-        cfg.species[1].count = 3;
+        cfg.species[0].count = 2;
+        cfg.species[1].count = 2;
         cfg.species[2].count = 2;
+        cfg.species[3].count = 2;
 
         let mut sim = Simulation::new(cfg).unwrap();
         // Pack atoms tightly so repulsion, bond order, valence, AND electrostatics all fire.
@@ -762,9 +802,10 @@ mod tests {
     fn cell_list_matches_brute_force_exactly() {
         let mut cfg = SimConfig::organic_soup();
         cfg.boundary = BoundaryMode::Periodic;
-        cfg.species[0].count = 20;
-        cfg.species[1].count = 15;
-        cfg.species[2].count = 15;
+        cfg.species[0].count = 16;
+        cfg.species[1].count = 12;
+        cfg.species[2].count = 10;
+        cfg.species[3].count = 12;
 
         let mut sim_cell = Simulation::new(cfg.clone()).unwrap();
         let mut sim_brute = Simulation::new(cfg).unwrap();
@@ -788,11 +829,12 @@ mod tests {
     fn organic_soup_periodic_conserves_energy_and_momentum() {
         let mut cfg = SimConfig::organic_soup();
         cfg.boundary = BoundaryMode::Periodic;
-        cfg.dt = 0.003;
+        cfg.dt = 0.0025;
         cfg.species[0].count = 32;
         cfg.species[1].count = 16;
-        cfg.species[2].count = 16;
-        cfg.box_size = [20.0, 20.0, 20.0];
+        cfg.species[2].count = 12;
+        cfg.species[3].count = 12;
+        cfg.box_size = [22.0, 22.0, 22.0];
 
         let mut sim = Simulation::new(cfg).unwrap();
         let mut max_e = 0.0_f64;

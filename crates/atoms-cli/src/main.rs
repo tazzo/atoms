@@ -84,7 +84,7 @@ fn make_jsonl_sample(
     let total = diag.energy.total();
 
     format!(
-        "{{\"event\":\"sample\",\"step\":{},\"time\":{:.6},\"temp\":{:.6},\"energy\":{{\"ke\":{:.6},\"rep\":{:.6},\"bond\":{:.6},\"val\":{:.6},\"elec\":{:.6},\"wall\":{:.6},\"internal\":{:.6},\"total\":{:.6},\"drift_rel\":{:.6e}}},\"momentum_drift\":{:.6e},\"max_speed\":{:.6},\"bonds\":{},\"locked_bonds\":{},\"bonded_molecules\":{},\"free_atoms\":{},\"largest_molecule\":{},\"formulas\":{},\"reaction_delta\":{}}}",
+        "{{\"event\":\"sample\",\"step\":{},\"time\":{:.6},\"temp\":{:.6},\"energy\":{{\"ke\":{:.6},\"rep\":{:.6},\"bond\":{:.6},\"val\":{:.6},\"elec\":{:.6},\"wall\":{:.6},\"internal\":{:.6},\"total\":{:.6},\"drift_rel\":{:.6e}}},\"momentum_drift\":{:.6e},\"max_speed\":{:.6},\"bonds\":{},\"locked_bonds\":{},\"bonds_snapped\":{},\"bonds_broken\":{},\"energy_released_total\":{:.6},\"bonded_molecules\":{},\"free_atoms\":{},\"largest_molecule\":{},\"formulas\":{},\"reaction_delta\":{}}}",
         diag.step,
         diag.time,
         temp,
@@ -101,6 +101,9 @@ fn make_jsonl_sample(
         diag.max_speed,
         diag.bond_count,
         diag.locked_bond_count,
+        diag.bonds_snapped,
+        diag.bonds_broken,
+        diag.energy_released_total,
         diag.molecules.bonded_molecules,
         diag.molecules.free_atoms,
         diag.molecules.largest_size,

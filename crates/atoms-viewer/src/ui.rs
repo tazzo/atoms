@@ -108,12 +108,16 @@ pub fn build_ui(
     style.visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(65, 78, 98));
     ctx.set_style(style);
 
-    // Floating toggle chip when side panel is hidden
+    // Floating toggle chip anchored in the exact same TOP-RIGHT corner as "Hide »".
     if !ui_state.panel_open {
         egui::Area::new(egui::Id::new("panel_toggle"))
-            .fixed_pos(Pos2::new(10.0, 10.0))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 6.0))
             .show(ctx, |ui| {
-                if ui.button("☰ Controls").clicked() {
+                if ui
+                    .small_button("« Show")
+                    .on_hover_text("Show side panel (P to toggle)")
+                    .clicked()
+                {
                     ui_state.panel_open = true;
                 }
             });
@@ -250,7 +254,11 @@ pub fn build_ui(
                         ui.end_row();
 
                         ui.label(RichText::new("Stored in bonds (E_int)").color(Color32::from_rgb(185, 145, 255)));
-                        ui.monospace(format!("{:>8.2}", diag.energy.internal));
+                        ui.monospace(format!("{:>8.2}", diag.energy.internal))
+                            .on_hover_text(format!(
+                                "Snapped: {}  Broken: {}  Released E: {:.2}",
+                                diag.bonds_snapped, diag.bonds_broken, diag.energy_released_total
+                            ));
                         ui.end_row();
 
                         ui.label(RichText::new("Repulsion + Wall").color(Color32::from_rgb(165, 185, 210)));

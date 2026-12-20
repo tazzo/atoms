@@ -80,6 +80,9 @@ pub struct Diagnostics {
     pub max_speed: f64,
     pub bond_count: usize,
     pub locked_bond_count: usize,
+    pub bonds_snapped: u64,
+    pub bonds_broken: u64,
+    pub energy_released_total: f64,
     pub molecules: MoleculeCensus,
 }
 
@@ -110,6 +113,9 @@ pub struct Simulation {
     pub thermostat_rate: f64,
     /// Locked bond pairs `(min_i, max_j) -> stored internal energy` (released when bond breaks).
     pub locked_bonds: HashMap<(usize, usize), f64>,
+    pub bonds_snapped: u64,
+    pub bonds_broken: u64,
+    pub energy_released_total: f64,
     cell_list: CellList,
     uf: UnionFind,
     pos_scratch: Vec<[f64; 3]>,
@@ -138,6 +144,9 @@ impl Simulation {
             thermostat_temp: None,
             thermostat_rate: 0.008,
             locked_bonds: HashMap::new(),
+            bonds_snapped: 0,
+            bonds_broken: 0,
+            energy_released_total: 0.0,
             cell_list: CellList::new(),
             uf: UnionFind::new(n),
             pos_scratch: Vec::with_capacity(n),
@@ -157,6 +166,9 @@ impl Simulation {
         let n = self.particles.len();
         self.phi_scratch.resize(n, 0.0);
         self.locked_bonds.clear();
+        self.bonds_snapped = 0;
+        self.bonds_broken = 0;
+        self.energy_released_total = 0.0;
         self.step_count = 0;
         self.time = 0.0;
         self.compute_forces();
@@ -338,12 +350,13 @@ impl Simulation {
                 }
                 let absorbed = 0.5 * mu * v_par * v_par * (1.0 - alpha * alpha);
                 self.locked_bonds.insert(key, absorbed);
+                self.bonds_snapped += 1;
                 b.locked = true;
                 b.stored_energy = absorbed;
             }
         }
 
-        // 2. Release locked bonds that stretched back past the break threshold.
+        // 2. Release locked bonds that stretched back past the break threshold (bo <= 0.20).
         let mut to_release = Vec::new();
         for (&(i, j), &stored) in &self.locked_bonds {
             let mut delta = self.particles[i].pos - self.particles[j].pos;
@@ -363,13 +376,15 @@ impl Simulation {
                 &self.config.species[self.particles[j].species_idx],
             );
             let (bo, _) = bond_order(r, sigma, self.config.forces.bond_outer);
-            if bo <= 0.12 {
+            if bo <= 0.20 {
                 to_release.push(((i, j), delta, r, stored));
             }
         }
 
         for (key, delta, r, stored) in to_release {
             self.locked_bonds.remove(&key);
+            self.bonds_broken += 1;
+            self.energy_released_total += stored;
             if stored <= 1e-12 || r <= 1e-10 {
                 continue;
             }
@@ -746,6 +761,9 @@ impl Simulation {
             max_speed,
             bond_count,
             locked_bond_count,
+            bonds_snapped: self.bonds_snapped,
+            bonds_broken: self.bonds_broken,
+            energy_released_total: self.energy_released_total,
             molecules,
         }
     }
@@ -1119,5 +1137,58 @@ mod tests {
         assert!(final_d.energy.internal > 1.0, "expected energy stored in bond reservoir");
         assert!(max_e_drift < 1e-3, "snap energy drift too large: {max_e_drift:e}");
         assert!(max_p_drift < 1e-11, "snap momentum drift too large: {max_p_drift:e}");
+    }
+
+    #[test]
+    fn breaking_a_locked_bond_releases_exact_stored_energy_and_keeps_momentum() {
+        let mut cfg = SimConfig::simple_bonding();
+        cfg.boundary = BoundaryMode::Periodic;
+        cfg.box_size = [20.0, 20.0, 20.0];
+        cfg.dt = 0.0016;
+        cfg.forces.enable_snap = true;
+        cfg.forces.snap_damping = 0.85;
+        cfg.forces.bond_depth = 8.0;
+        cfg.forces.valence_stiffness = 28.0;
+        cfg.forces.valence_softness = 0.06;
+        cfg.species[0].count = 1;
+        cfg.species[1].count = 1;
+
+        let mut sim = Simulation::new(cfg).unwrap();
+        sim.particles[0].pos = Vec3::new(8.5, 10.0, 0.0);
+        sim.particles[1].pos = Vec3::new(11.5, 10.0, 0.0);
+        sim.particles[0].vel = Vec3::new(1.0, 0.0, 0.0);
+        sim.particles[1].vel = Vec3::new(-0.4, 0.0, 0.0);
+        sim.rebaseline();
+
+        // 1. Let H and O collide and snap-lock
+        sim.step_n(1_500);
+        let locked = sim.diagnostics();
+        assert_eq!(locked.locked_bond_count, 1);
+        let stored_before = locked.energy.internal;
+        assert!(stored_before > 1.0);
+
+        // 2. Kick H hard enough to escape the well and break the bond
+        sim.kick_particle(0, -6.5);
+        sim.step_n(1_500);
+        let after = sim.diagnostics();
+
+        assert_eq!(after.locked_bond_count, 0, "bond should have broken after kick");
+        assert_eq!(after.energy.internal, 0.0, "all stored energy must be released");
+        assert!(after.bonds_broken >= 1);
+        assert!(
+            (after.energy_released_total - stored_before).abs() < 1e-9,
+            "released energy must match stored energy: released={} stored={stored_before}",
+            after.energy_released_total
+        );
+        assert!(
+            after.energy_drift_rel.abs() < 2e-3,
+            "total energy must stay conserved across break/release: drift={:e}",
+            after.energy_drift_rel
+        );
+        assert!(
+            after.momentum_drift < 1e-11,
+            "momentum must stay conserved across break/release: drift={:e}",
+            after.momentum_drift
+        );
     }
 }

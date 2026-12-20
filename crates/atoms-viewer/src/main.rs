@@ -582,6 +582,7 @@ struct ShotOptions {
     height: u32,
     select_atom: Option<SelectTarget>,
     panel_open: bool,
+    show_ui: bool,
     forces_open: bool,
     panel_scroll_y: Option<f32>,
     inspector_pos: Option<[f32; 2]>,
@@ -735,7 +736,7 @@ fn render_headless_screenshot(
         true,
     );
 
-    if opts.panel_open || ui_state.selected_atom.is_some() {
+    if opts.show_ui {
         let egui_ctx = egui::Context::default();
         // Disable fade-in animations so windows, collapsible headers & popups render at crisp 100% state.
         egui_ctx.style_mut(|s| s.animation_time = 0.0);
@@ -1365,6 +1366,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut size: (u32, u32) = (1280, 800);
     let mut select_atom: Option<SelectTarget> = None;
     let mut panel_open = true;
+    let mut show_ui = true;
     let mut forces_open = false;
     let mut panel_scroll_y: Option<f32> = None;
     let mut inspector_pos: Option<[f32; 2]> = None;
@@ -1402,7 +1404,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     SelectTarget::Index(v.parse()?)
                 });
             }
-            "--no-ui" => panel_open = false,
+            "--no-ui" => {
+                panel_open = false;
+                show_ui = false;
+            }
             "--panel" => {
                 panel_open = match args.next().ok_or("missing --panel value")?.as_str() {
                     "open" | "on" | "true" => true,
@@ -1505,6 +1510,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 height: size.1,
                 select_atom,
                 panel_open,
+                show_ui,
                 forces_open,
                 panel_scroll_y,
                 inspector_pos,

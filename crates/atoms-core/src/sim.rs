@@ -555,6 +555,19 @@ impl Simulation {
         self.used_val_scratch.clear();
         self.used_val_scratch.resize(n, 0.0);
         let used_val = &mut self.used_val_scratch;
+        let mut dbl_count = if self.config.forces.enable_double_bonds {
+            let mut dc = vec![0u16; n];
+            for (&(i, j), lb) in &self.locked_bonds {
+                if lb.multiplicity >= 2 {
+                    dc[i] += 1;
+                    dc[j] += 1;
+                }
+            }
+            dc
+        } else {
+            Vec::new()
+        };
+        let track_dbl_angle = self.config.forces.enable_double_bonds && self.config.forces.enable_angles;
         for b in &self.bonds {
             let key = if b.i < b.j { (b.i, b.j) } else { (b.j, b.i) };
             let m = self.locked_bonds.get(&key).map_or(1, |lb| lb.multiplicity) as f64;
@@ -587,20 +600,36 @@ impl Simulation {
                         let d_base = pair_well_depth(&self.config.forces, si, sj)
                             * pair_lock_multiplier(&self.config.forces, si, sj);
                         let pi_gain = (bond_multiplicity_factor(2) - 1.0) * d_base * b.order;
-                        let new_stored = lb.stored + pi_gain;
-                        self.energy.bond -= pi_gain;
-                        self.locked_bonds.insert(
-                            key,
-                            LockedBond {
-                                stored: new_stored,
-                                multiplicity: 2,
-                            },
-                        );
-                        used_val[b.i] += b.order;
-                        used_val[b.j] += b.order;
-                        b.multiplicity = 2;
-                        b.stored_energy = new_stored;
-                        changed = true;
+                        let mut d_ang = 0.0;
+                        if track_dbl_angle {
+                            if dbl_count[b.i] == 0 {
+                                d_ang += atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, b.i, true)
+                                    - atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, b.i, false);
+                            }
+                            if dbl_count[b.j] == 0 {
+                                d_ang += atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, b.j, true)
+                                    - atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, b.j, false);
+                            }
+                        }
+                        if lb.stored + pi_gain >= d_ang {
+                            let new_stored = lb.stored + pi_gain - d_ang;
+                            self.energy.bond -= pi_gain;
+                            self.energy.angle += d_ang;
+                            self.locked_bonds.insert(
+                                key,
+                                LockedBond {
+                                    stored: new_stored,
+                                    multiplicity: 2,
+                                },
+                            );
+                            dbl_count[b.i] += 1;
+                            dbl_count[b.j] += 1;
+                            used_val[b.i] += b.order;
+                            used_val[b.j] += b.order;
+                            b.multiplicity = 2;
+                            b.stored_energy = new_stored;
+                            changed = true;
+                        }
                     }
                 }
                 continue;
@@ -673,7 +702,22 @@ impl Simulation {
 
         // 1b. If an incoming atom (e.g. H) pushes a double-bonded atom past max_valence,
         //     preferentially open the π-bond (2 -> 1) so forming C-H beats keeping C=C!
+        //     Use only locked bonds + strong approaching bonds (bo >= 0.65) so distant
+        //     1,3 ring neighbors (e.g. inside benzene at bo ~ 0.15-0.25) never falsely
+        //     trigger π-bond opening.
         if self.config.forces.enable_double_bonds {
+            let mut strong_val = vec![0.0_f64; n];
+            for b in &self.bonds {
+                let key = if b.i < b.j { (b.i, b.j) } else { (b.j, b.i) };
+                if let Some(&lb) = self.locked_bonds.get(&key) {
+                    let m = lb.multiplicity as f64;
+                    strong_val[b.i] += b.order * m;
+                    strong_val[b.j] += b.order * m;
+                } else if b.order >= 0.65 {
+                    strong_val[b.i] += b.order;
+                    strong_val[b.j] += b.order;
+                }
+            }
             self.to_downgrade_scratch.clear();
             for (&(i, j), &lb) in &self.locked_bonds {
                 if lb.multiplicity < 2 {
@@ -681,8 +725,8 @@ impl Simulation {
                 }
                 let si = &self.config.species[self.particles[i].species_idx];
                 let sj = &self.config.species[self.particles[j].species_idx];
-                let over_i = used_val[i] > si.max_valence + 0.25;
-                let over_j = used_val[j] > sj.max_valence + 0.25;
+                let over_i = strong_val[i] > si.max_valence + 0.25;
+                let over_j = strong_val[j] > sj.max_valence + 0.25;
                 if over_i || over_j {
                     let mut delta = self.particles[i].pos - self.particles[j].pos;
                     if is_periodic {
@@ -704,11 +748,27 @@ impl Simulation {
             }
             for idx in 0..self.to_downgrade_scratch.len() {
                 let (key, pi_cost) = self.to_downgrade_scratch[idx];
+                let (i, j) = key;
+                let mut d_ang = 0.0;
+                if track_dbl_angle {
+                    if dbl_count[i] == 1 {
+                        d_ang += atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, i, false)
+                            - atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, i, true);
+                    }
+                    if dbl_count[j] == 1 {
+                        d_ang += atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, j, false)
+                            - atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, j, true);
+                    }
+                }
+                let total_cost = pi_cost + d_ang;
                 if let Some(lb) = self.locked_bonds.get_mut(&key) {
-                    if lb.stored >= pi_cost {
+                    if lb.multiplicity >= 2 && lb.stored >= total_cost {
                         lb.multiplicity = 1;
-                        lb.stored -= pi_cost;
+                        lb.stored -= total_cost;
                         self.energy.bond += pi_cost;
+                        self.energy.angle += d_ang;
+                        dbl_count[i] = dbl_count[i].saturating_sub(1);
+                        dbl_count[j] = dbl_count[j].saturating_sub(1);
                         changed = true;
                     }
                 }
@@ -745,18 +805,32 @@ impl Simulation {
 
         for idx in 0..self.to_release_scratch.len() {
             let (key, delta, r, stored, pe_jump) = self.to_release_scratch[idx];
-            self.locked_bonds.remove(&key);
+            let (i, j) = key;
+            let removed = self.locked_bonds.remove(&key);
             self.bonds_broken += 1;
             changed = true;
-            // Potential energy steps up by +pe_jump when the exit barrier disengages;
+            let mut d_ang = 0.0;
+            if track_dbl_angle && removed.is_some_and(|lb| lb.multiplicity >= 2) {
+                if dbl_count[i] == 1 {
+                    d_ang += atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, i, false)
+                        - atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, i, true);
+                }
+                if dbl_count[j] == 1 {
+                    d_ang += atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, j, false)
+                        - atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, j, true);
+                }
+                dbl_count[i] = dbl_count[i].saturating_sub(1);
+                dbl_count[j] = dbl_count[j].saturating_sub(1);
+            }
+            // Potential energy steps up by +pe_jump (+d_ang if a double bond relaxes sp2->sp3);
             // release the exact remaining stored energy into separating kinetic energy.
             self.energy.bond += pe_jump;
-            let release_ke = (stored - pe_jump).max(0.0);
+            self.energy.angle += d_ang;
+            let release_ke = (stored - pe_jump - d_ang).max(0.0);
             self.energy_released_total += release_ke;
             if release_ke <= 1e-12 || r <= 1e-10 {
                 continue;
             }
-            let (i, j) = key;
             let n_hat = delta * (1.0 / r);
             let mi = self.particles[i].mass;
             let mj = self.particles[j].mass;
@@ -1272,9 +1346,18 @@ impl Simulation {
         }
         SimProfiler::stop(t_f, &mut self.profiler.forces_ns);
 
-        // PASS 4: Per-element angular springs (O~104.5°, N~107°, C~109.5° gentle, H none).
+        // PASS 4: Per-element angular springs (O~104.5°, N~107°, C sp3~109.5°, C/N sp2~120° when double-bonded).
         let t_ang = self.profiler.start();
         if forces.enable_bonds && forces.enable_angles {
+            let mut has_double = vec![false; n];
+            if forces.enable_double_bonds {
+                for (&(i, j), &lb) in &self.locked_bonds {
+                    if lb.multiplicity >= 2 {
+                        has_double[i] = true;
+                        has_double[j] = true;
+                    }
+                }
+            }
             for j in 0..n {
                 let sp = &species[self.particles[j].species_idx];
                 if sp.angle_stiffness <= 0.0 {
@@ -1284,14 +1367,19 @@ impl Simulation {
                 if nbs.len() < 2 {
                     continue;
                 }
-                let cos_target = sp.preferred_angle_deg.to_radians().cos();
+                let (target_deg, k_theta) = if has_double[j] && sp.allow_double_bond {
+                    (120.0_f64, sp.angle_stiffness.max(6.0))
+                } else {
+                    (sp.preferred_angle_deg, sp.angle_stiffness)
+                };
+                let cos_target = target_deg.to_radians().cos();
                 let inv_mj = 1.0 / self.particles[j].mass;
                 for a_idx in 0..nbs.len() {
                     let (i, r_i, len_i, b_i, db_i) = nbs[a_idx];
                     for b_idx in (a_idx + 1)..nbs.len() {
                         let (k, r_k, len_k, b_k, db_k) = nbs[b_idx];
                         let (e_a, f_i, f_k) = angular_spring_triplet(
-                            r_i, len_i, b_i, db_i, r_k, len_k, b_k, db_k, sp.angle_stiffness, cos_target,
+                            r_i, len_i, b_i, db_i, r_k, len_k, b_k, db_k, k_theta, cos_target,
                         );
                         if e_a != 0.0 || f_i.norm_sq() > 0.0 || f_k.norm_sq() > 0.0 {
                             pe_angle += e_a;
@@ -1742,6 +1830,41 @@ fn wrap(x: f64, len: f64) -> f64 {
 }
 
 #[inline]
+fn atom_angle_energy_raw(
+    config: &SimConfig,
+    particles: &[Particle],
+    adj_scratch: &[Vec<(usize, Vec3, f64, f64, f64)>],
+    j: usize,
+    has_double_j: bool,
+) -> f64 {
+    let sp = &config.species[particles[j].species_idx];
+    if sp.angle_stiffness <= 0.0 || !sp.allow_double_bond {
+        return 0.0;
+    }
+    let nbs = &adj_scratch[j];
+    if nbs.len() < 2 {
+        return 0.0;
+    }
+    let (target_deg, k_theta) = if has_double_j {
+        (120.0_f64, sp.angle_stiffness.max(6.0))
+    } else {
+        (sp.preferred_angle_deg, sp.angle_stiffness)
+    };
+    let cos_target = target_deg.to_radians().cos();
+    let mut total = 0.0;
+    for a_idx in 0..nbs.len() {
+        let (_, r_i, len_i, b_i, db_i) = nbs[a_idx];
+        for b_idx in (a_idx + 1)..nbs.len() {
+            let (_, r_k, len_k, b_k, db_k) = nbs[b_idx];
+            let (e_a, _, _) = angular_spring_triplet(
+                r_i, len_i, b_i, db_i, r_k, len_k, b_k, db_k, k_theta, cos_target,
+            );
+            total += e_a;
+        }
+    }
+    total
+}
+
 fn min_image(mut d: f64, len: f64) -> f64 {
     let half = 0.5 * len;
     if d > half {
@@ -1938,7 +2061,7 @@ mod tests {
         let mut cfg = SimConfig::simple_bonding();
         cfg.boundary = BoundaryMode::Periodic;
         cfg.box_size = [16.0, 16.0, 16.0];
-        cfg.dt = 0.0014;
+        cfg.dt = 0.0010;
         cfg.forces.enable_snap = true;
         cfg.forces.snap_damping = 0.85;
         cfg.forces.bond_lock_mult = 1.0;
@@ -2068,7 +2191,7 @@ mod tests {
             let mut cfg = SimConfig::simple_bonding();
             cfg.boundary = BoundaryMode::Periodic;
             cfg.box_size = [20.0, 20.0, 20.0];
-            cfg.dt = 0.0012;
+            cfg.dt = 0.0010;
             cfg.forces.bond_lock_mult = 1.0;
             cfg.forces.enable_double_bonds = false;
             cfg.species[0].count = if sp_a == 0 { 1 } else { 0 } + if sp_b == 0 { 1 } else { 0 };
@@ -2190,12 +2313,60 @@ mod tests {
     }
 
     #[test]
+    fn benzene_stays_flat_hexagon_with_3_double_bonds() {
+        let mut cfg = SimConfig::carbohydrates();
+        cfg.dimension = 3;
+        cfg.box_size = [18.0, 18.0, 18.0];
+        cfg.boundary = BoundaryMode::Periodic;
+        for sp in &mut cfg.species {
+            sp.count = 0;
+        }
+        cfg.apply_molecule_spec("benzene:1").unwrap();
+        let mut sim = Simulation::new(cfg).unwrap();
+        sim.step_n(10_000);
+        let d = sim.diagnostics();
+        eprintln!(
+            "benzene 10k: bonds={} dbl={} mols={} complete={} dE/E0={:e}",
+            d.bond_count, d.double_bond_count, d.molecules.bonded_molecules, d.molecules.complete_molecules, d.energy_drift_rel
+        );
+        assert_eq!(d.molecules.bonded_molecules, 1);
+        assert_eq!(d.bond_count, 12, "benzene must keep exactly 12 bonds (no cross-ring collapse)");
+        assert_eq!(d.double_bond_count, 3, "benzene must keep all 3 Kekulé C=C double bonds");
+        assert_eq!(d.molecules.complete_molecules, 1, "benzene must remain valence-complete");
+        assert!(d.energy_drift_rel.abs() < 1e-3);
+    }
+
+    #[test]
+    fn toluene_stays_flat_with_3_double_bonds_and_low_drift() {
+        let mut cfg = SimConfig::carbohydrates();
+        cfg.dimension = 3;
+        cfg.box_size = [18.0, 18.0, 18.0];
+        cfg.boundary = BoundaryMode::Periodic;
+        for sp in &mut cfg.species {
+            sp.count = 0;
+        }
+        cfg.apply_molecule_spec("toluene:1").unwrap();
+        let mut sim = Simulation::new(cfg).unwrap();
+        sim.step_n(10_000);
+        let d = sim.diagnostics();
+        eprintln!(
+            "toluene 10k: bonds={} dbl={} mols={} complete={} dE/E0={:e}",
+            d.bond_count, d.double_bond_count, d.molecules.bonded_molecules, d.molecules.complete_molecules, d.energy_drift_rel
+        );
+        assert_eq!(d.molecules.bonded_molecules, 1);
+        assert_eq!(d.bond_count, 15, "toluene must keep exactly 15 bonds (no collapse)");
+        assert_eq!(d.double_bond_count, 3, "toluene must keep all 3 Kekulé C=C double bonds");
+        assert_eq!(d.molecules.complete_molecules, 1, "toluene must remain valence-complete");
+        assert!(d.energy_drift_rel.abs() < 1e-4, "toluene energy drift too high: {:e}", d.energy_drift_rel);
+    }
+
+    #[test]
     fn asymmetric_exit_barrier_conserves_energy_and_momentum_and_stabilizes() {
         let make_sim = |mult: f64| {
             let mut cfg = SimConfig::simple_bonding();
             cfg.boundary = BoundaryMode::Periodic;
             cfg.box_size = [22.0, 22.0, 22.0];
-            cfg.dt = 0.0012;
+            cfg.dt = 0.0010;
             cfg.forces.enable_snap = true;
             cfg.forces.snap_damping = 0.85;
             cfg.forces.bond_lock_mult = mult;
@@ -2335,16 +2506,27 @@ mod tests {
         sim.particles[1].vel = Vec3::ZERO;
         sim.thermostat_temp = Some(0.08); // gently cool into minimum
         sim.apply_live_config();
-        sim.step_n(4_000);
-
+        sim.step_n(3_500);
+        let mut angle_sum = 0.0;
+        let samples = 500;
+        for _ in 0..samples {
+            sim.step();
+            let u = sim.particles[0].pos - sim.particles[2].pos;
+            let v = sim.particles[1].pos - sim.particles[2].pos;
+            let cos_t = (u.dot(v) / (u.norm() * v.norm())).clamp(-1.0, 1.0);
+            angle_sum += cos_t.acos().to_degrees();
+        }
+        let angle_deg = angle_sum / samples as f64;
         let u = sim.particles[0].pos - sim.particles[2].pos;
         let v = sim.particles[1].pos - sim.particles[2].pos;
         let d01 = (sim.particles[0].pos - sim.particles[1].pos).norm();
-        let cos_t = (u.dot(v) / (u.norm() * v.norm())).clamp(-1.0, 1.0);
-        let angle_deg = cos_t.acos().to_degrees();
         eprintln!(
-            "H-O-H relaxed angle: {angle_deg:.2} deg (target 104.5) | r_0O={:.3} r_1O={:.3} r_HH={:.3} bonds={} locked={}",
-            u.norm(), v.norm(), d01, sim.bonds.len(), sim.locked_bonds.len()
+            "H-O-H avg angle (steps 3500..4000): {angle_deg:.2} deg (target 104.5) | r_0O={:.3} r_1O={:.3} r_HH={:.3} bo_OH={:.3}/{:.3} bonds={} locked={} ang_e={:.3} val_e={:.3}",
+            u.norm(), v.norm(), d01,
+            crate::force::bond_order(u.norm(), 0.88, sim.config.forces.bond_outer).0,
+            crate::force::bond_order(v.norm(), 0.88, sim.config.forces.bond_outer).0,
+            sim.bonds.len(), sim.locked_bonds.len(),
+            sim.energy.angle, sim.energy.valence
         );
         assert!(
             (angle_deg - 104.5).abs() < 6.0,

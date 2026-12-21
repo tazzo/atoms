@@ -178,7 +178,7 @@ impl Default for ForceConfig {
             bond_depth: 9.0,
             polarity_boost: default_polarity_boost(),
             en_repulsion: default_en_repulsion(),
-            bond_outer: 0.50,
+            bond_outer: 0.38,
             valence_stiffness: 38.0,
             valence_softness: default_valence_softness(),
             enable_snap: default_enable_snap(),

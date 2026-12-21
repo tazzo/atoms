@@ -121,26 +121,34 @@ pub fn run_quantum_exchange(
                     continue;
                 }
 
-                let (bo1, d1) = locked_bond_eval(forces, config, positions, species_ids, k1.0, k1.1, is_2d, is_periodic, box_size);
-                let (bo2, d2) = locked_bond_eval(forces, config, positions, species_ids, k2.0, k2.1, is_2d, is_periodic, box_size);
-                if bo1 < 0.25 || bo2 < 0.25 {
+                let (bo1, d1_eff, d1_base) = locked_bond_eval(forces, config, positions, species_ids, k1.0, k1.1, is_2d, is_periodic, box_size);
+                let (bo2, d2_eff, d2_base) = locked_bond_eval(forces, config, positions, species_ids, k2.0, k2.1, is_2d, is_periodic, box_size);
+                // Require substantial overlap (bo >= 0.45) so distant 1,3 ring neighbors
+                // (e.g. inside benzene/toluene at bo ~ 0.25) do not self-swap across the ring.
+                if bo1 < 0.45 || bo2 < 0.45 {
                     continue;
                 }
 
-                let (bo_old1, d_old1) = locked_bond_eval(forces, config, positions, species_ids, a, b, is_2d, is_periodic, box_size);
-                let (bo_old2, d_old2) = locked_bond_eval(forces, config, positions, species_ids, c, d, is_2d, is_periodic, box_size);
+                let (bo_old1, d_old1_eff, d_old1_base) = locked_bond_eval(forces, config, positions, species_ids, a, b, is_2d, is_periodic, box_size);
+                let (bo_old2, d_old2_eff, d_old2_base) = locked_bond_eval(forces, config, positions, species_ids, c, d, is_2d, is_periodic, box_size);
 
-                // Exact covalent potential change (negative = more stable after swap).
-                let pe_before = -(d_old1 * bo_old1 + d_old2 * bo_old2);
-                let pe_after = -(d1 * bo1 + d2 * bo2);
-                let delta_pe_bond = pe_after - pe_before;
+                // Exact covalent potential change accounting for the fact that unlocked pairs
+                // ALREADY contribute `-d_base * bo`: locking adds `-(d_eff - d_base) * bo`,
+                // unlocking adds `+(d_eff - d_base) * bo`.
+                let delta_pe_bond = (d_old1_eff - d_old1_base) * bo_old1
+                    + (d_old2_eff - d_old2_base) * bo_old2
+                    - (d1_eff - d1_base) * bo1
+                    - (d2_eff - d2_base) * bo2;
+
+                // Score preference uses full well-depth difference so swaps remain biased toward stronger bonds.
+                let score_pe = -(d1_eff * bo1 + d2_eff * bo2) + (d_old1_eff * bo_old1 + d_old2_eff * bo_old2);
 
                 // Small dipole preference bias (for scoring probability; exact ledger uses delta_pe_bond).
                 let q_bias = 0.25
                     * (charges[k1.0] * charges[k1.1] + charges[k2.0] * charges[k2.1]
                         - charges[a] * charges[b]
                         - charges[c] * charges[d]);
-                let score_de = delta_pe_bond + q_bias;
+                let score_de = score_pe + q_bias;
 
                 let accept_prob = if score_de <= 0.0 {
                     0.85
@@ -158,8 +166,8 @@ pub fn run_quantum_exchange(
                     continue;
                 }
 
-                let w_sum = (d1 * bo1 + d2 * bo2).max(1e-9);
-                let st1 = total_stored_after * (d1 * bo1) / w_sum;
+                let w_sum = (d1_eff * bo1 + d2_eff * bo2).max(1e-9);
+                let st1 = total_stored_after * (d1_eff * bo1) / w_sum;
                 let st2 = total_stored_after - st1;
 
                 locked.remove(&(a, b));
@@ -194,12 +202,13 @@ fn locked_bond_eval(
     is_2d: bool,
     is_periodic: bool,
     box_size: [f64; 3],
-) -> (f64, f64) {
+) -> (f64, f64, f64) {
     let si = &config.species[species_ids[i]];
     let sj = &config.species[species_ids[j]];
     let delta = pair_delta(positions[i], positions[j], is_2d, is_periodic, box_size);
     let r = delta.norm();
     let (bo, _) = bond_order(r, pair_sigma(si, sj), forces.bond_outer);
-    let d_eff = pair_well_depth(forces, si, sj) * pair_lock_multiplier(forces, si, sj);
-    (bo, d_eff)
+    let d_base = pair_well_depth(forces, si, sj);
+    let d_eff = d_base * pair_lock_multiplier(forces, si, sj);
+    (bo, d_eff, d_base)
 }

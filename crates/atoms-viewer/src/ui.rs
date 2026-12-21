@@ -678,7 +678,13 @@ pub fn build_ui(
                             }
                             ui.add(egui::TextEdit::singleline(&mut sp.symbol).desired_width(34.0));
                             ui.add(egui::DragValue::new(&mut sp.count).speed(1.0).range(0..=400));
-                            ui.add(egui::DragValue::new(&mut sp.mass).speed(0.1).range(0.1..=20.0));
+                            if ui
+                                .add(egui::DragValue::new(&mut sp.mass).speed(0.1).range(0.1..=20.0))
+                                .on_hover_text(format!("Auto radius r={:.2} (∝ m^1/3)", sp.radius))
+                                .changed()
+                            {
+                                sp.radius = atoms_core::force::radius_from_mass(sp.mass);
+                            }
                             ui.add(egui::DragValue::new(&mut sp.max_valence).speed(0.25).range(0.0..=8.0));
                             ui.add(egui::DragValue::new(&mut sp.electronegativity).speed(0.02).range(0.0..=1.2));
                             if can_delete && ui.small_button("Del").clicked() {
@@ -700,7 +706,7 @@ pub fn build_ui(
                             symbol: format!("X{}", draft.species.len() + 1),
                             name: "Custom".into(),
                             mass: 2.0,
-                            radius: 0.44,
+                            radius: atoms_core::force::radius_from_mass(2.0),
                             max_valence: 3.0,
                             electronegativity: 0.60,
                             color: [0.95, 0.78, 0.32],

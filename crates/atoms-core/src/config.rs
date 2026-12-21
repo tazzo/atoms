@@ -182,7 +182,7 @@ impl SimConfig {
                 symbol: "A".into(),
                 name: "Neutral sphere".into(),
                 mass: 1.0,
-                radius: 0.50,
+                radius: crate::force::radius_from_mass(1.0),
                 max_valence: 0.0,
                 electronegativity: 0.5,
                 color: [0.42, 0.72, 0.96],
@@ -210,7 +210,7 @@ impl SimConfig {
                     symbol: "H".into(),
                     name: "Hydrogen (1-bond)".into(),
                     mass: 1.0,
-                    radius: 0.36,
+                    radius: crate::force::radius_from_mass(1.0),
                     max_valence: 1.0,
                     electronegativity: 0.20,
                     color: [0.68, 0.88, 0.98],
@@ -220,7 +220,7 @@ impl SimConfig {
                     symbol: "O".into(),
                     name: "Oxygen (2-bond)".into(),
                     mass: 2.4,
-                    radius: 0.45,
+                    radius: crate::force::radius_from_mass(2.4),
                     max_valence: 2.0,
                     electronegativity: 0.85,
                     color: [0.95, 0.38, 0.34],
@@ -249,7 +249,7 @@ impl SimConfig {
                     symbol: "H".into(),
                     name: "Hydrogen (1-bond)".into(),
                     mass: 1.0,
-                    radius: 0.36,
+                    radius: crate::force::radius_from_mass(1.0),
                     max_valence: 1.0,
                     electronegativity: 0.20,
                     color: [0.68, 0.88, 0.98],
@@ -259,7 +259,7 @@ impl SimConfig {
                     symbol: "O".into(),
                     name: "Oxygen (2-bond)".into(),
                     mass: 2.4,
-                    radius: 0.45,
+                    radius: crate::force::radius_from_mass(2.4),
                     max_valence: 2.0,
                     electronegativity: 0.85,
                     color: [0.95, 0.38, 0.34],
@@ -269,7 +269,7 @@ impl SimConfig {
                     symbol: "N".into(),
                     name: "Nitrogen (3-bond)".into(),
                     mass: 2.1,
-                    radius: 0.44,
+                    radius: crate::force::radius_from_mass(2.1),
                     max_valence: 3.0,
                     electronegativity: 0.72,
                     color: [0.69, 0.53, 1.00],
@@ -279,7 +279,7 @@ impl SimConfig {
                     symbol: "C".into(),
                     name: "Carbon (4-bond)".into(),
                     mass: 2.0,
-                    radius: 0.47,
+                    radius: crate::force::radius_from_mass(2.0),
                     max_valence: 4.0,
                     electronegativity: 0.50,
                     color: [0.34, 0.82, 0.62],
@@ -308,7 +308,7 @@ impl SimConfig {
                     symbol: "H".into(),
                     name: "Hydrogen (1-bond)".into(),
                     mass: 1.0,
-                    radius: 0.36,
+                    radius: crate::force::radius_from_mass(1.0),
                     max_valence: 1.0,
                     electronegativity: 0.20,
                     color: [0.68, 0.88, 0.98],
@@ -318,7 +318,7 @@ impl SimConfig {
                     symbol: "C".into(),
                     name: "Carbon (4-bond)".into(),
                     mass: 2.0,
-                    radius: 0.47,
+                    radius: crate::force::radius_from_mass(2.0),
                     max_valence: 4.0,
                     electronegativity: 0.50,
                     color: [0.34, 0.82, 0.62],
@@ -484,6 +484,8 @@ impl SimConfig {
         };
 
         let sp = &mut self.species[idx];
+        let mut mass_changed = false;
+        let mut explicit_radius = false;
         for pair in fields_str.split(',') {
             let pair = pair.trim();
             if pair.is_empty() {
@@ -496,8 +498,14 @@ impl SimConfig {
             let v = v.trim();
             match k {
                 "count" => sp.count = v.parse().map_err(|_| format!("invalid count '{v}'"))?,
-                "mass" => sp.mass = v.parse().map_err(|_| format!("invalid mass '{v}'"))?,
-                "radius" => sp.radius = v.parse().map_err(|_| format!("invalid radius '{v}'"))?,
+                "mass" => {
+                    sp.mass = v.parse().map_err(|_| format!("invalid mass '{v}'"))?;
+                    mass_changed = true;
+                }
+                "radius" => {
+                    sp.radius = v.parse().map_err(|_| format!("invalid radius '{v}'"))?;
+                    explicit_radius = true;
+                }
                 "valence" | "max_valence" => {
                     sp.max_valence = v.parse().map_err(|_| format!("invalid valence '{v}'"))?
                 }
@@ -508,6 +516,9 @@ impl SimConfig {
                 "color" => sp.color = parse_hex_color(v)?,
                 _ => return Err(format!("unknown species field '{k}'")),
             }
+        }
+        if mass_changed && !explicit_radius {
+            sp.radius = crate::force::radius_from_mass(sp.mass);
         }
         Ok(())
     }

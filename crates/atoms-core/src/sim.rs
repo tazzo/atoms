@@ -597,7 +597,7 @@ impl Simulation {
             let sigma = pair_sigma(si, sj);
             let mut dv_dr = 0.0;
 
-            // (1) Core repulsion
+            // (1) Core repulsion (starts at sigma_ij = r_i + r_j, uniform epsilon)
             if pc.r < sigma {
                 let (v_rep, d_rep) = soft_repulsion_scalar(pc.r, forces.repulsion_epsilon, sigma);
                 pe_rep += v_rep;

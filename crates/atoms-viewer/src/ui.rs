@@ -3,14 +3,20 @@ use std::fs;
 use std::path::PathBuf;
 
 use atoms_core::force::{bare_pair_potential, effective_pair_potential, pair_bond_cutoff, pair_sigma};
-use atoms_core::{BoundaryMode, Diagnostics, SimConfig, Simulation, SpeciesConfig};
-use egui::{Color32, CornerRadius, Pos2, RichText, Stroke, Vec2};
+use atoms_core::{BoundaryMode, Diagnostics, MoleculeHistory, SimConfig, Simulation, SpeciesConfig};
+use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorMode {
     Species,
     Charge,
     Speed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoleculeFilter {
+    All,
+    Complete,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -32,6 +38,9 @@ pub struct UiState {
     pub inspector_pos: Option<[f32; 2]>,
     pub color_mode: ColorMode,
     pub show_bonds: bool,
+    pub show_mol_strip: bool,
+    pub mol_filter: MoleculeFilter,
+    pub mol_history: MoleculeHistory,
     pub selected_atom: Option<usize>,
     pub plot_species_a: usize,
     pub plot_species_b: usize,
@@ -62,6 +71,9 @@ impl UiState {
             inspector_pos: None,
             color_mode: ColorMode::Species,
             show_bonds: true,
+            show_mol_strip: true,
+            mol_filter: MoleculeFilter::All,
+            mol_history: MoleculeHistory::new(18_000),
             selected_atom: None,
             plot_species_a: 0,
             plot_species_b: 1,
@@ -115,7 +127,7 @@ pub fn build_ui(
     diag: &Diagnostics,
     paused: &mut bool,
     ui_state: &mut UiState,
-) {
+) -> Rect {
     ui_state.clamp_species(sim.config.species.len());
 
     // Compact dark scientific styling
@@ -200,7 +212,10 @@ pub fn build_ui(
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Preset:").weak());
-                        if ui.small_button("CHON").clicked() {
+                        if ui.small_button("CHO").on_hover_text("Carbohydrates (H+C+O, default — no Nitrogen)").clicked() {
+                            ui_state.pending_preset = Some("cho");
+                        }
+                        if ui.small_button("CHON").on_hover_text("Organic soup with Nitrogen").clicked() {
                             ui_state.pending_preset = Some("organic");
                         }
                         if ui.small_button("H+O").on_hover_text("Water (2:1 H+O)").clicked() {
@@ -402,6 +417,13 @@ pub fn build_ui(
                             .on_hover_text("Fraction of radial collision speed stored inside the bond on capture")
                             .changed();
                         changed |= ui
+                            .add(
+                                egui::Slider::new(&mut sim.config.forces.bond_lock_mult, 1.0..=3.5)
+                                    .text("Exit barrier ×"),
+                            )
+                            .on_hover_text("Easy in (1.0×), harder out (N×). Extra energy banked conservatively in E_stored.")
+                            .changed();
+                        changed |= ui
                             .add(egui::Slider::new(&mut sim.config.forces.bond_outer, 0.20..=1.50).text("Bond range"))
                             .changed();
                         changed |= ui
@@ -485,6 +507,34 @@ pub fn build_ui(
                 });
             });
     }
+
+    // Top 2-row Molecule Summary Strip (spans strictly above the 2D box / 3D cube!)
+    if ui_state.show_mol_strip {
+        egui::TopBottomPanel::top("molecule_strip")
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(13, 17, 25))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 62))),
+            )
+            .show(ctx, |ui| {
+                draw_molecule_strip(ui, diag, ui_state);
+            });
+    } else {
+        egui::Area::new(egui::Id::new("mol_strip_toggle"))
+            .anchor(egui::Align2::LEFT_TOP, egui::vec2(8.0, 6.0))
+            .show(ctx, |ui| {
+                if ui
+                    .small_button("Molecules ▾")
+                    .on_hover_text("Show molecule summary grid")
+                    .clicked()
+                {
+                    ui_state.show_mol_strip = true;
+                }
+            });
+    }
+
+    let sim_rect = ctx.available_rect();
 
     // Floating Inspector Pop-up for clicked atom
     if let Some(atom_idx) = ui_state.selected_atom {
@@ -635,6 +685,9 @@ pub fn build_ui(
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Template:").weak());
+                    if ui.small_button("CHO (Carbs)").clicked() {
+                        *draft = SimConfig::carbohydrates();
+                    }
                     if ui.small_button("CHON").clicked() {
                         *draft = SimConfig::organic_soup();
                     }
@@ -827,6 +880,8 @@ pub fn build_ui(
             ui_state.builder_open = false;
         }
     }
+
+    sim_rect
 }
 
 fn list_saved_presets() -> Vec<PathBuf> {
@@ -1003,6 +1058,12 @@ fn draw_potential_plot(
     let well_depth = bare_vals.iter().map(|&(_, v)| v).fold(0.0_f64, f64::min);
     let label = if env.is_some() {
         format!("cyan=bare ({well_depth:.1})  amber=live eff")
+    } else if sim.config.forces.bond_lock_mult > 1.01 {
+        format!(
+            "in={well_depth:.1}  exit×{:.1} ({:.1})  r_cut={r_cut:.2}",
+            sim.config.forces.bond_lock_mult,
+            well_depth * sim.config.forces.bond_lock_mult
+        )
     } else {
         format!("well={well_depth:.2}  r_eq={sigma:.2}  r_cut={r_cut:.2}")
     };
@@ -1013,4 +1074,213 @@ fn draw_potential_plot(
         egui::FontId::monospace(10.0),
         Color32::from_rgb(175, 190, 210),
     );
+}
+
+fn draw_molecule_strip(ui: &mut egui::Ui, diag: &Diagnostics, ui_state: &mut UiState) {
+    let ttl = ui_state.mol_history.ttl_steps;
+    let filtered: Vec<_> = ui_state
+        .mol_history
+        .slots
+        .iter()
+        .filter(|s| match ui_state.mol_filter {
+            MoleculeFilter::All => true,
+            MoleculeFilter::Complete => s.is_complete(),
+        })
+        .collect();
+
+    // Compact header bar
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Molecules")
+                .strong()
+                .small()
+                .color(Color32::from_rgb(185, 205, 232)),
+        );
+        ui.label(
+            RichText::new(format!(
+                "{} active · {} complete",
+                diag.molecules.bonded_molecules, diag.molecules.complete_molecules
+            ))
+            .monospace()
+            .small()
+            .weak(),
+        );
+        ui.add_space(6.0);
+        ui.selectable_value(&mut ui_state.mol_filter, MoleculeFilter::All, RichText::new("All").small());
+        ui.selectable_value(
+            &mut ui_state.mol_filter,
+            MoleculeFilter::Complete,
+            RichText::new("Complete").small(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("×").on_hover_text("Hide molecule grid").clicked() {
+                ui_state.show_mol_strip = false;
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("0 aging")
+                    .small()
+                    .color(Color32::from_rgb(120, 130, 146)),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("open")
+                    .small()
+                    .color(Color32::from_rgb(240, 184, 87)),
+            );
+            let (d2, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
+            ui.painter().circle_filled(d2.center(), 3.0, Color32::from_rgb(240, 184, 87));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("complete")
+                    .small()
+                    .color(Color32::from_rgb(72, 218, 140)),
+            );
+            let (d1, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
+            ui.painter().circle_filled(d1.center(), 3.0, Color32::from_rgb(72, 218, 140));
+        });
+    });
+
+    ui.add_space(4.0);
+
+    // 2-row stable-ordered grid filled column by column (highest count at top-left).
+    const CARD_W: f32 = 88.0;
+    const CARD_H: f32 = 22.0;
+    const GAP_X: f32 = 5.0;
+    const GAP_Y: f32 = 4.0;
+    let avail_w = ui.available_width().max(CARD_W);
+    let cols = (((avail_w + GAP_X) / (CARD_W + GAP_X)).floor() as usize).max(1);
+    let max_cards = cols * 2;
+    let grid_h = CARD_H * 2.0 + GAP_Y;
+    let (grid_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, grid_h), egui::Sense::hover());
+
+    if filtered.is_empty() {
+        let msg = match ui_state.mol_filter {
+            MoleculeFilter::All => "No bonded molecules yet — waiting for collisions…",
+            MoleculeFilter::Complete => "No valence-complete molecules yet — waiting for full bonds…",
+        };
+        ui.painter().text(
+            Pos2::new(grid_rect.left() + 4.0, grid_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            msg,
+            egui::FontId::proportional(11.5),
+            Color32::from_rgb(120, 132, 150),
+        );
+        return;
+    }
+
+    let font_formula = egui::FontId::monospace(11.0);
+    let font_count = egui::FontId::monospace(10.5);
+
+    for (idx, slot) in filtered.iter().take(max_cards).enumerate() {
+        let col = idx / 2;
+        let row = idx % 2;
+        let x = grid_rect.left() + col as f32 * (CARD_W + GAP_X);
+        let y = grid_rect.top() + row as f32 * (CARD_H + GAP_Y);
+        let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(CARD_W, CARD_H));
+
+        let alpha = slot.opacity(ttl);
+        let fade = |c: Color32| -> Color32 {
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha * 255.0).round() as u8)
+        };
+
+        let (bg, border, dot, text_col) = if slot.count == 0 {
+            (
+                fade(Color32::from_rgb(24, 28, 36)),
+                fade(Color32::from_rgb(70, 78, 92)),
+                fade(Color32::from_rgb(110, 118, 132)),
+                fade(Color32::from_rgb(148, 156, 170)),
+            )
+        } else if slot.is_complete() {
+            (
+                Color32::from_rgb(18, 38, 31),
+                Color32::from_rgb(62, 188, 124),
+                Color32::from_rgb(72, 224, 144),
+                Color32::from_rgb(225, 248, 236),
+            )
+        } else {
+            (
+                Color32::from_rgb(38, 31, 20),
+                Color32::from_rgb(198, 148, 62),
+                Color32::from_rgb(242, 186, 86),
+                Color32::from_rgb(248, 234, 204),
+            )
+        };
+
+        let painter = ui.painter();
+        painter.rect_filled(card, CornerRadius::same(4), bg);
+        painter.rect_stroke(
+            card,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        painter.circle_filled(Pos2::new(card.left() + 8.0, card.center().y), 3.0, dot);
+
+        // Truncate overly long formulas gracefully so they never bleed outside the pill.
+        let formula_txt = if slot.formula.len() > 7 {
+            format!("{}…", &slot.formula[..6])
+        } else {
+            slot.formula.clone()
+        };
+        painter.text(
+            Pos2::new(card.left() + 15.0, card.center().y),
+            egui::Align2::LEFT_CENTER,
+            formula_txt,
+            font_formula.clone(),
+            text_col,
+        );
+
+        let count_txt = if slot.count == 0 {
+            "0".to_string()
+        } else {
+            format!("×{}", slot.count)
+        };
+        painter.text(
+            Pos2::new(card.right() - 5.0, card.center().y),
+            egui::Align2::RIGHT_CENTER,
+            count_txt,
+            font_count.clone(),
+            if slot.count == 0 {
+                text_col
+            } else {
+                dot
+            },
+        );
+
+        // Hover tooltip with full stoichiometry & aging info
+        let resp = ui.interact(card, egui::Id::new(("mol_card", &slot.formula)), egui::Sense::hover());
+        resp.on_hover_text(if slot.count == 0 {
+            let left = ttl.saturating_sub(slot.age_at_zero_steps);
+            format!(
+                "{}  (count: 0, peak: {})\nStatus: extinct ({})\nFades out in {} steps",
+                slot.formula,
+                slot.peak_count,
+                if slot.ever_complete { "was complete" } else { "open valence" },
+                left
+            )
+        } else {
+            format!(
+                "{}  (count: {}, complete: {}/{}, peak: {})\nAtoms: {}  •  Min open valence slots: {}",
+                slot.formula,
+                slot.count,
+                slot.complete_count,
+                slot.count,
+                slot.peak_count,
+                slot.size,
+                slot.free_slots
+            )
+        });
+    }
+
+    if filtered.len() > max_cards {
+        let hidden = filtered.len() - max_cards;
+        ui.painter().text(
+            Pos2::new(grid_rect.right() - 2.0, grid_rect.bottom() - 2.0),
+            egui::Align2::RIGHT_BOTTOM,
+            format!("+{hidden} more"),
+            egui::FontId::monospace(9.5),
+            Color32::from_rgb(135, 148, 168),
+        );
+    }
 }

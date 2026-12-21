@@ -7,6 +7,6 @@ pub mod sim;
 pub mod vec;
 
 pub use config::{BoundaryMode, ForceConfig, SimConfig, SpeciesConfig, WallConfig};
-pub use molecules::MoleculeCensus;
+pub use molecules::{FormulaStat, MoleculeCensus, MoleculeHistory, MoleculeSlot};
 pub use sim::{ActiveBond, Diagnostics, EnergyBreakdown, Particle, Simulation};
 pub use vec::Vec3;

@@ -1,5 +1,5 @@
-# Default configuration for Phase 2 (2D CHON simplified chemistry with real mass proportions)
-# Run with: atoms-viewer --config config/default.toml
+# Default configuration for atoms (CHO carbohydrates: H=1, C=12, O=16 — no Nitrogen)
+# Run with: atoms-viewer --config config/default.toml  (or add --dim 3 for 3D Cube)
 
 dimension = 2
 seed = 42
@@ -24,6 +24,7 @@ valence_stiffness = 34.0
 valence_softness = 0.055
 enable_snap = true
 snap_damping = 0.85
+bond_lock_mult = 1.8
 elec_strength = 3.0
 charge_transfer = 0.55
 elec_softening = 0.65
@@ -37,27 +38,7 @@ radius = 0.25
 max_valence = 1.0
 electronegativity = 0.20
 color = [0.94, 0.96, 0.98]
-count = 84
-
-[[species]]
-symbol = "O"
-name = "Oxygen (2-bond)"
-mass = 16.0
-radius = 0.63
-max_valence = 2.0
-electronegativity = 0.85
-color = [0.98, 0.22, 0.26]
-count = 36
-
-[[species]]
-symbol = "N"
-name = "Nitrogen (3-bond)"
-mass = 14.0
-radius = 0.60
-max_valence = 3.0
-electronegativity = 0.72
-color = [0.24, 0.56, 1.00]
-count = 30
+count = 100
 
 [[species]]
 symbol = "C"
@@ -67,4 +48,14 @@ radius = 0.57
 max_valence = 4.0
 electronegativity = 0.50
 color = [0.16, 0.82, 0.48]
-count = 30
+count = 40
+
+[[species]]
+symbol = "O"
+name = "Oxygen (2-bond)"
+mass = 16.0
+radius = 0.63
+max_valence = 2.0
+electronegativity = 0.85
+color = [0.98, 0.22, 0.26]
+count = 40

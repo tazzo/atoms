@@ -15,13 +15,16 @@ The long-term goal is a fast, programmable sandbox where simple, energy-conservi
     3. **Valence saturation penalty**: smooth over-coordination energy $\frac{k}{2} \max(0, C_i - V_i)^2$ limiting bonds (e.g. `H=1`, `O=2`, `C=4`).
     4. **Dynamic electronegativity & electrostatics**: bond-induced partial charges $q_i = \sum_j \kappa_q (\chi_j - \chi_i) b_{ij}$ + smoothly cut-off Coulomb forces (with full chain-rule gradient!).
     5. **Conservative snap-lock bonds**: when a pair with free valence drops into the well (`b ≥ 0.80`), radial collision speed is damped symmetrically (`snap_damping = 0.85`, preserving total momentum to machine precision) and the exact removed kinetic energy is stored inside `E_stored` per bond — released right back into equal-and-opposite separating velocity if a strong collision breaks the bond (`b ≤ 0.12`).
-  - **Molecule tracking**: **Union-Find** connected components and Hill-like formula census (`H2`, `HO`, `H2O`, `CO`, `CHO`, `CH2O`, ...).
+  - **Molecule tracking & aging summary**: **Union-Find** connected components, Hill-like formula census (`H2`, `HO`, `H2O`, `CO`, `CHO`, `CH2O`, ...), per-molecule valence completion (`deg >= max_valence`), and **`MoleculeHistory`** stable-ordered aging queue (`count` desc, extinct `0` entries stay dimmed at the tail before expiring).
+  - **Plug-and-play force contract**: `ForceTerm` trait and `builtin_force_terms()` registry in `force.rs` ready for custom potentials (Morse, Lennard-Jones, dipole, hydrogen bonds, magnetic).
+  - **Conservative asymmetric exit-barrier latch (`bond_lock_mult = 1.8`)**: entering a bond uses the normal smooth well `D_ij`; once locked, exiting climbs up to `bond_lock_mult × D_ij` (scaled proportionally for weak bonds like `O–O` so water still wins), banking the exact energy offset inside `E_stored` and resynchronizing forces immediately (exact `ΔE` to `~1e-7`, `ΔP < 1e-11`).
 - **Headless CLI (`crates/atoms-cli`)**: Fast runner reporting `KE`, `PE_bond`, `PE_val`, `PE_elec`, `E_total`, `dE/E0`, bonds, molecule count, and top formulas (plus `--csv`).
 - **Interactive & Headless GPU Viewer (`crates/atoms-viewer`)**:
   - Cross-platform `wgpu` + `egui` interface supporting **live 2D Box ↔ 3D Cube** switching (`View: 2D Box | 3D Cube` or `--dim 2|3`):
     - **2D Box**: shaded spheres, bond sticks colored by polarity and scaled by bond order, pan + zoom.
     - **3D Cube**: 12-edge wireframe cube with floor grid, ray-shaded impostor spheres with exact `@builtin(frag_depth)` occlusion, camera-facing cylindrical bond sticks, sRGB-linearized CPK colors, atmospheric depth fade, orbit camera (`--orbit YAW,PITCH`), and projected 3D click-picking.
-  - Collapsible side panel (Play/Pause/Step/Reset/Screenshot, presets, live energy breakdown & sparkline chart, molecule census, color mode `Species`/`Charge`/`Speed`, live force sliders, and **pair action-potential plot `V(r)`**).
+  - **Top 2-row Molecule Summary Strip** above the 2D box / 3D cube: shows formulas, counts, **complete** (green) vs **open valence** (amber) badges, fading **`0` aging** cards at the end, and an **`All | Complete`** filter toggle.
+  - Collapsible side panel (Play/Pause/Step/Reset/Screenshot, presets `CHO` / `CHON` / `H+O` / `H+C` / `Rep.` / `Mix…`, live energy breakdown & sparkline chart, molecule census, color mode `Species`/`Charge`/`Speed`, live force sliders including **`Exit barrier ×`**, and **pair action-potential plot `V(r)`**).
   - **Clickable atoms** (works paused or running, 2D and 3D!) open a floating **Inspector pop-up** with position, speed, `KE`, coordination `C/V`, partial charge `q`, active bonds, live effective **`V_eff(r)` potential curve** (showing how neighboring bonds shift the escape energy), and a **`Kick (+3.0 speed)`** button to test bond breaking.
   - **Autonomous headless screenshots**: render world + full `egui` UI offscreen to PNG without opening a window!
   - Controls: `Space` pause/resume • `R` reset • `S` save screenshot • `P` toggle side panel • `Esc` quit • Left-click inspect atom • Scroll zoom • Right-drag pan (2D) / orbit (3D).
@@ -60,7 +63,8 @@ cargo run --release -p atoms-viewer -- --headless --preset organic --steps 4000 
 
 ## Presets
 
-- `organic` (default, `config/default.toml`): 180 **CHON** atoms (`H×84`, `O×36`, `N×30`, `C×30`), strong bond wells (`D=8.0`), Pauling polarity + EN-EN weakening, snap-lock bonds.
+- `cho` (default, `config/default.toml`): 180 **CHO carbohydrate** atoms (`H×100`, `C×40`, `O×40` — no Nitrogen, ideal for tuning chemistry/stability).
+- `organic` (`chon`): 180 **CHON** atoms (`H×84`, `O×36`, `N×30`, `C×30`), includes Nitrogen.
 - `simple` (`water`): 150 atoms (`H×100`, `O×50`), 2:1 water stoichiometry.
 - `hc` (`hydrocarbons`): 134 atoms (`H×100`, `C×34`), chains, branches, and `CH4`/`C2H6`-style clusters.
 - `repulsion`: 100 identical atoms, smooth repulsion only (Prototype 1 baseline).

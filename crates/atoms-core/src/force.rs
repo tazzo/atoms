@@ -52,6 +52,22 @@ pub fn pair_well_depth(forces: &ForceConfig, a: &SpeciesConfig, b: &SpeciesConfi
     forces.bond_depth * polar_factor * en_factor
 }
 
+/// Effective asymmetric exit-barrier multiplier for a locked pair `(a, b)`.
+///
+/// Weak bonds (e.g. `O-O` where `D_ij < bond_depth`) receive a proportionally
+/// gentler exit barrier so they can still rearrange, while normal and polar bonds
+/// (e.g. `C-C`, `C-H`, `O-H`) receive the full `bond_lock_mult` barrier.
+#[inline]
+pub fn pair_lock_multiplier(forces: &ForceConfig, a: &SpeciesConfig, b: &SpeciesConfig) -> f64 {
+    let m = forces.bond_lock_mult.max(1.0);
+    if m <= 1.0 || forces.bond_depth <= 0.0 {
+        return 1.0;
+    }
+    let d_ij = pair_well_depth(forces, a, b);
+    let ratio = (d_ij / forces.bond_depth).clamp(0.0, 1.0);
+    1.0 + (m - 1.0) * ratio
+}
+
 /// Pair bond-order outer cutoff r_b = sigma_ij + bond_outer.
 #[inline]
 pub fn pair_bond_cutoff(forces: &ForceConfig, a: &SpeciesConfig, b: &SpeciesConfig) -> f64 {
@@ -205,6 +221,59 @@ pub fn effective_pair_potential(
     }
 
     v
+}
+
+/// Plug-and-play force term contract so new potentials (Morse, Lennard-Jones,
+/// dipole, hydrogen bonds, magnetic, angular bending, ...) can be registered
+/// and composed cleanly without rewriting the Velocity Verlet integrator.
+pub trait ForceTerm: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn label(&self) -> &'static str;
+    fn enabled(&self, cfg: &ForceConfig) -> bool;
+    /// Pairwise scalar contribution `(potential, dV_dr)` at separation `r`.
+    fn pair_potential(&self, cfg: &ForceConfig, a: &SpeciesConfig, b: &SpeciesConfig, r: f64) -> (f64, f64);
+}
+
+pub struct SoftRepulsionTerm;
+
+impl ForceTerm for SoftRepulsionTerm {
+    fn id(&self) -> &'static str {
+        "soft_repulsion"
+    }
+    fn label(&self) -> &'static str {
+        "Core soft-sphere repulsion"
+    }
+    fn enabled(&self, cfg: &ForceConfig) -> bool {
+        cfg.repulsion_epsilon > 0.0
+    }
+    fn pair_potential(&self, cfg: &ForceConfig, a: &SpeciesConfig, b: &SpeciesConfig, r: f64) -> (f64, f64) {
+        soft_repulsion_scalar(r, cfg.repulsion_epsilon, pair_sigma(a, b))
+    }
+}
+
+pub struct CovalentBondTerm;
+
+impl ForceTerm for CovalentBondTerm {
+    fn id(&self) -> &'static str {
+        "covalent_bond_order"
+    }
+    fn label(&self) -> &'static str {
+        "Covalent bond-order well (Pauling polarity)"
+    }
+    fn enabled(&self, cfg: &ForceConfig) -> bool {
+        cfg.enable_bonds && cfg.bond_depth > 0.0
+    }
+    fn pair_potential(&self, cfg: &ForceConfig, a: &SpeciesConfig, b: &SpeciesConfig, r: f64) -> (f64, f64) {
+        let sigma = pair_sigma(a, b);
+        let d_ij = pair_well_depth(cfg, a, b);
+        let (bo, dbo_dr) = bond_order(r, sigma, cfg.bond_outer);
+        (-d_ij * bo, -d_ij * dbo_dr)
+    }
+}
+
+/// Default plug-and-play pairwise force registry.
+pub fn builtin_force_terms() -> Vec<Box<dyn ForceTerm>> {
+    vec![Box::new(SoftRepulsionTerm), Box::new(CovalentBondTerm)]
 }
 
 /// Smooth 1D wall repulsion pushing toward +direction when `dist < cutoff`.

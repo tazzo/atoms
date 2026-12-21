@@ -70,6 +70,12 @@ pub struct ForceConfig {
     /// Fraction of radial approach velocity removed on snap capture in [0, 1].
     #[serde(default = "default_snap_damping")]
     pub snap_damping: f64,
+    /// Asymmetric exit-barrier multiplier for locked bonds (>= 1.0).
+    /// Entering a bond uses depth D_ij; once locked, pulling it back out climbs
+    /// `bond_lock_mult * D_ij` (with exact zero-step energy banked in `E_stored`
+    /// and released back cleanly upon bond breaking).
+    #[serde(default = "default_bond_lock_mult")]
+    pub bond_lock_mult: f64,
     /// Medium-range Coulomb coupling constant k_e.
     pub elec_strength: f64,
     /// Partial charge transferred per unit bond order and electronegativity diff.
@@ -100,6 +106,10 @@ fn default_snap_damping() -> f64 {
     0.85
 }
 
+fn default_bond_lock_mult() -> f64 {
+    1.8
+}
+
 impl Default for ForceConfig {
     fn default() -> Self {
         Self {
@@ -114,6 +124,7 @@ impl Default for ForceConfig {
             valence_softness: default_valence_softness(),
             enable_snap: default_enable_snap(),
             snap_damping: default_snap_damping(),
+            bond_lock_mult: default_bond_lock_mult(),
             elec_strength: 3.0,
             charge_transfer: 0.55,
             elec_softening: 0.65,
@@ -157,11 +168,59 @@ pub struct SimConfig {
 
 impl Default for SimConfig {
     fn default() -> Self {
-        Self::organic_soup()
+        Self::carbohydrates()
     }
 }
 
 impl SimConfig {
+    /// Default three-species carbohydrate / organic sandbox (CHO: H=1, C=12, O=16 — no Nitrogen).
+    pub fn carbohydrates() -> Self {
+        Self {
+            dimension: 2,
+            seed: 42,
+            box_size: [40.0, 40.0, 40.0],
+            dt: 0.0012,
+            initial_speed: 1.0,
+            boundary: BoundaryMode::SoftWalls,
+            wall: WallConfig {
+                epsilon: 24.0,
+                cutoff: 1.1,
+            },
+            forces: ForceConfig::default(),
+            species: vec![
+                SpeciesConfig {
+                    symbol: "H".into(),
+                    name: "Hydrogen (1-bond)".into(),
+                    mass: 1.0,
+                    radius: crate::force::radius_from_mass(1.0),
+                    max_valence: 1.0,
+                    electronegativity: 0.20,
+                    color: [0.94, 0.96, 0.98],
+                    count: 100,
+                },
+                SpeciesConfig {
+                    symbol: "C".into(),
+                    name: "Carbon (4-bond)".into(),
+                    mass: 12.0,
+                    radius: crate::force::radius_from_mass(12.0),
+                    max_valence: 4.0,
+                    electronegativity: 0.50,
+                    color: [0.16, 0.82, 0.48],
+                    count: 40,
+                },
+                SpeciesConfig {
+                    symbol: "O".into(),
+                    name: "Oxygen (2-bond)".into(),
+                    mass: 16.0,
+                    radius: crate::force::radius_from_mass(16.0),
+                    max_valence: 2.0,
+                    electronegativity: 0.85,
+                    color: [0.98, 0.22, 0.26],
+                    count: 40,
+                },
+            ],
+        }
+    }
     /// Prototype 1 baseline: 100 identical atoms with smooth repulsion only.
     pub fn repulsion_only() -> Self {
         Self {
@@ -333,6 +392,7 @@ impl SimConfig {
             "repulsion" | "repulsion_only" => Some(Self::repulsion_only()),
             "simple" | "simple_bonding" | "water" => Some(Self::simple_bonding()),
             "hc" | "hydrocarbons" => Some(Self::hydrocarbons()),
+            "cho" | "carbs" | "carbohydrates" => Some(Self::carbohydrates()),
             "organic" | "organic_soup" | "chon" => Some(Self::organic_soup()),
             _ => None,
         }
@@ -443,6 +503,9 @@ impl SimConfig {
             "snap_damping" | "forces.snap_damping" => {
                 self.forces.snap_damping = parse_f64()?
             }
+            "bond_lock_mult" | "forces.bond_lock_mult" => {
+                self.forces.bond_lock_mult = parse_f64()?
+            }
             "elec_strength" | "forces.elec_strength" => self.forces.elec_strength = parse_f64()?,
             "charge_transfer" | "forces.charge_transfer" => {
                 self.forces.charge_transfer = parse_f64()?
@@ -528,7 +591,7 @@ impl SimConfig {
          dimension (2|3), seed, dt, initial_speed, boundary (soft_walls|periodic), box (L|WxH|WxHxD)\n  \
          wall.epsilon, wall.cutoff\n  \
          enable_bonds, enable_electrostatics, repulsion_epsilon, bond_depth, polarity_boost, en_repulsion, bond_outer,\n  \
-         valence_stiffness, valence_softness, enable_snap, snap_damping, elec_strength, charge_transfer, elec_softening, elec_cutoff\n  \
+         valence_stiffness, valence_softness, enable_snap, snap_damping, bond_lock_mult, elec_strength, charge_transfer, elec_softening, elec_cutoff\n  \
          species.<SYMBOL>.<count|mass|radius|valence|chi|name|color>\n\
          Species shorthand:\n  \
          --species N:count=24,mass=2.2,radius=0.44,valence=3,chi=0.72,color=#b088ff"
@@ -572,6 +635,7 @@ impl SimConfig {
         if self.forces.valence_stiffness < 0.0
             || self.forces.valence_softness <= 0.0
             || !(0.0..=1.0).contains(&self.forces.snap_damping)
+            || !(1.0..=5.0).contains(&self.forces.bond_lock_mult)
             || self.forces.elec_softening <= 0.0
             || self.forces.elec_cutoff <= 0.0
         {

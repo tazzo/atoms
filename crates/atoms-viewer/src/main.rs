@@ -12,7 +12,7 @@ use atoms_core::{BoundaryMode, Diagnostics, SimConfig, Simulation};
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::ScreenDescriptor;
 use render3d::{fill_instances_3d, AtomInstance3D, BondInstance3D, Camera3D, WorldRenderer3D};
-use ui::{build_ui, ColorMode, UiState};
+use ui::{build_ui, ColorMode, MoleculeFilter, UiState};
 use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -587,6 +587,8 @@ struct ShotOptions {
     select_atom: Option<SelectTarget>,
     panel_open: bool,
     show_ui: bool,
+    show_mol_strip: bool,
+    mol_filter: MoleculeFilter,
     builder_open: bool,
     forces_open: bool,
     panel_scroll_y: Option<f32>,
@@ -633,6 +635,8 @@ fn render_headless_screenshot(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut ui_state = UiState::new();
     ui_state.panel_open = opts.panel_open;
+    ui_state.show_mol_strip = opts.show_mol_strip;
+    ui_state.mol_filter = opts.mol_filter;
     ui_state.builder_open = opts.builder_open;
     if opts.builder_open {
         ui_state.draft_config = Some(sim.config.clone());
@@ -654,18 +658,20 @@ fn render_headless_screenshot(
         }
     }
 
-    // Sample energy history along the run so the sparkline is populated!
+    // Sample energy history & aging molecule history along the run so both are populated!
     let samples = 60u64;
     let chunk = (opts.steps / samples).max(1);
     let mut done = 0u64;
     let d0 = sim.diagnostics();
     ui_state.push_energy(&d0);
+    ui_state.mol_history.update(&d0.molecules, d0.step);
     while done < opts.steps {
         let s = chunk.min(opts.steps - done);
         sim.step_n(s);
         done += s;
         let d = sim.diagnostics();
         ui_state.push_energy(&d);
+        ui_state.mol_history.update(&d.molecules, d.step);
     }
 
     if let Some((id, dv)) = opts.kick {
@@ -674,6 +680,7 @@ fn render_headless_screenshot(
     }
 
     let diag = sim.diagnostics();
+    ui_state.mol_history.update(&diag.molecules, diag.step);
     ui_state.selected_atom = resolve_select_target(&sim, opts.select_atom.as_ref());
 
     let instance = wgpu::Instance::default();
@@ -713,11 +720,51 @@ fn render_headless_screenshot(
 
     let mut world = WorldRenderer::new(&device, format);
     let mut world3d = WorldRenderer3D::new(&device, format, opts.width, opts.height);
-    let sim_width = if opts.panel_open {
-        opts.width.saturating_sub(320)
-    } else {
-        opts.width
-    };
+
+    // Run egui layout BEFORE encoding the 2D/3D world so we know the exact viewport
+    // left over below the top molecule strip and left of the right controls panel!
+    let mut egui_state_out: Option<(egui_wgpu::Renderer, egui::FullOutput, Vec<egui::ClippedPrimitive>)> = None;
+    let mut sim_rect = [0u32, 0u32, opts.width.max(1), opts.height.max(1)];
+    if opts.show_ui {
+        let egui_ctx = egui::Context::default();
+        // Disable fade-in animations so windows, collapsible headers & popups render at crisp 100% state.
+        egui_ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        let mut paused = true;
+        // Run three layout passes (for ScrollArea offset + CollapsingHeader + ComboBox popups),
+        // uploading texture deltas on EVERY pass so the font atlas is never dropped!
+        let mut full_output = egui::FullOutput::default();
+        let mut avail = egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(opts.width as f32, opts.height as f32),
+        );
+        for pass_i in 0..3 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(opts.width as f32, opts.height as f32),
+                )),
+                time: Some(pass_i as f64 * 0.5),
+                ..Default::default()
+            };
+            full_output = egui_ctx.run(raw_input, |ctx| {
+                ctx.style_mut(|s| s.animation_time = 0.0);
+                avail = build_ui(ctx, &mut sim, &diag, &mut paused, &mut ui_state);
+            });
+            for (id, delta) in &full_output.textures_delta.set {
+                egui_renderer.update_texture(&device, &queue, *id, delta);
+            }
+        }
+        let vx = avail.min.x.max(0.0).round() as u32;
+        let vy = avail.min.y.max(0.0).round() as u32;
+        let vw = avail.width().max(1.0).round().min(opts.width.saturating_sub(vx) as f32) as u32;
+        let vh = avail.height().max(1.0).round().min(opts.height.saturating_sub(vy) as f32) as u32;
+        sim_rect = [vx, vy, vw.max(1), vh.max(1)];
+        let clipped = egui_ctx.tessellate(full_output.shapes.clone(), 1.0);
+        egui_state_out = Some((egui_renderer, full_output, clipped));
+    }
+
+    let [vx, vy, sim_width, sim_height] = sim_rect;
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("headless-encoder"),
@@ -737,7 +784,7 @@ fn render_headless_screenshot(
                 cam3d.center = [p.x, p.y, p.z];
             }
         }
-        let u3d = cam3d.uniforms(sim_width as f32, opts.height as f32, sim.config.box_size);
+        let u3d = cam3d.uniforms(sim_width as f32, sim_height as f32, sim.config.box_size);
         let mut atoms3d = Vec::new();
         let mut bonds3d = Vec::new();
         fill_instances_3d(&sim, &ui_state, &mut atoms3d, &mut bonds3d);
@@ -747,7 +794,7 @@ fn render_headless_screenshot(
         world3d.encode(
             &mut encoder,
             &view,
-            [0, 0, sim_width, opts.height],
+            [vx, vy, sim_width, sim_height],
             atoms3d.len() as u32,
             bonds3d.len() as u32,
         );
@@ -762,7 +809,7 @@ fn render_headless_screenshot(
                 camera.center = [p.x, p.y];
             }
         }
-        let uniforms = camera.uniforms(sim_width as f32, opts.height as f32, sim.config.box_size);
+        let uniforms = camera.uniforms(sim_width as f32, sim_height as f32, sim.config.box_size);
 
         let mut atom_inst = Vec::new();
         let mut bond_inst = Vec::new();
@@ -772,40 +819,14 @@ fn render_headless_screenshot(
         world.encode(
             &mut encoder,
             &view,
-            [0, 0, sim_width, opts.height],
+            [vx, vy, sim_width, sim_height],
             atom_inst.len() as u32,
             bond_inst.len() as u32,
             true,
         );
     }
 
-    if opts.show_ui {
-        let egui_ctx = egui::Context::default();
-        // Disable fade-in animations so windows, collapsible headers & popups render at crisp 100% state.
-        egui_ctx.style_mut(|s| s.animation_time = 0.0);
-        let mut egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
-        let mut paused = true;
-        // Run three layout passes (for ScrollArea offset + CollapsingHeader + ComboBox popups),
-        // uploading texture deltas on EVERY pass so the font atlas is never dropped!
-        let mut full_output = egui::FullOutput::default();
-        for pass_i in 0..3 {
-            let raw_input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(opts.width as f32, opts.height as f32),
-                )),
-                time: Some(pass_i as f64 * 0.5),
-                ..Default::default()
-            };
-            full_output = egui_ctx.run(raw_input, |ctx| {
-                ctx.style_mut(|s| s.animation_time = 0.0);
-                build_ui(ctx, &mut sim, &diag, &mut paused, &mut ui_state);
-            });
-            for (id, delta) in &full_output.textures_delta.set {
-                egui_renderer.update_texture(&device, &queue, *id, delta);
-            }
-        }
-        let clipped = egui_ctx.tessellate(full_output.shapes, 1.0);
+    if let Some((mut egui_renderer, full_output, clipped)) = egui_state_out {
         let screen_desc = ScreenDescriptor {
             size_in_pixels: [opts.width, opts.height],
             pixels_per_point: 1.0,
@@ -885,6 +906,7 @@ struct App {
     last_pan_pos: [f32; 2],
     last_diag: Diagnostics,
     last_sample_time: Instant,
+    sim_rect: [f32; 4],
     exiting: bool,
     gpu: Option<GpuState>,
 }
@@ -896,6 +918,7 @@ impl App {
         let camera3d = Camera3D::new(sim.config.box_size);
         let mut ui_state = UiState::new();
         ui_state.push_energy(&diag);
+        ui_state.mol_history.update(&diag.molecules, diag.step);
         Self {
             sim,
             paused: false,
@@ -911,6 +934,7 @@ impl App {
             last_pan_pos: [0.0, 0.0],
             last_diag: diag,
             last_sample_time: Instant::now(),
+            sim_rect: [0.0, 0.0, 965.0, 820.0],
             exiting: false,
             gpu: None,
         }
@@ -929,7 +953,9 @@ impl App {
                 self.sim = new_sim;
                 self.ui_state.selected_atom = None;
                 self.ui_state.energy_history.clear();
+                self.ui_state.mol_history.clear();
                 self.ui_state.push_energy(&self.last_diag);
+                self.ui_state.mol_history.update(&self.last_diag.molecules, self.last_diag.step);
                 self.ui_state.status_message =
                     Some((format!("Switched to {new_dim}D"), Instant::now()));
             }
@@ -943,7 +969,9 @@ impl App {
                     self.sim = new_sim;
                     self.ui_state.selected_atom = None;
                     self.ui_state.energy_history.clear();
+                    self.ui_state.mol_history.clear();
                     self.ui_state.push_energy(&self.last_diag);
+                    self.ui_state.mol_history.update(&self.last_diag.molecules, self.last_diag.step);
                     self.ui_state.clamp_species(self.sim.config.species.len());
                     self.ui_state.status_message =
                         Some(("Applied custom mixture!".into(), Instant::now()));
@@ -972,7 +1000,9 @@ impl App {
                     self.sim = new_sim;
                     self.ui_state.selected_atom = None;
                     self.ui_state.energy_history.clear();
+                    self.ui_state.mol_history.clear();
                     self.ui_state.push_energy(&self.last_diag);
+                    self.ui_state.mol_history.update(&self.last_diag.molecules, self.last_diag.step);
                     self.ui_state.clamp_species(self.sim.config.species.len());
                 }
             }
@@ -982,7 +1012,9 @@ impl App {
             self.sim.reset();
             self.last_diag = self.sim.diagnostics();
             self.ui_state.energy_history.clear();
+            self.ui_state.mol_history.clear();
             self.ui_state.push_energy(&self.last_diag);
+            self.ui_state.mol_history.update(&self.last_diag.molecules, self.last_diag.step);
         }
         if self.ui_state.pending_step_once {
             self.ui_state.pending_step_once = false;
@@ -1004,17 +1036,13 @@ impl App {
     }
 
     fn pick_atom(&mut self) {
-        let Some(gpu) = self.gpu.as_ref() else {
+        if self.gpu.is_none() {
             return;
-        };
-        let panel_px = if self.ui_state.panel_open {
-            (315.0 * gpu.window.scale_factor()) as f32
-        } else {
-            0.0
-        };
-        let sim_w = (gpu.config.width as f32 - panel_px).max(1.0);
-        let sim_h = gpu.config.height as f32;
-        if self.cursor_pos[0] > sim_w {
+        }
+        let [vx, vy, sim_w, sim_h] = self.sim_rect;
+        let lx = self.cursor_pos[0] - vx;
+        let ly = self.cursor_pos[1] - vy;
+        if lx < 0.0 || ly < 0.0 || lx > sim_w || ly > sim_h {
             return;
         }
         if self.sim.config.dimension == 3 {
@@ -1032,8 +1060,8 @@ impl App {
                 ) else {
                     continue;
                 };
-                let dx = sx - self.cursor_pos[0];
-                let dy = sy - self.cursor_pos[1];
+                let dx = sx - lx;
+                let dy = sy - ly;
                 let dist = (dx * dx + dy * dy).sqrt();
                 let approx_px_r = ((p.radius * 0.95) as f32 / max_side as f32)
                     * sim_h
@@ -1060,8 +1088,8 @@ impl App {
             return;
         }
         let world = self.camera.screen_to_world(
-            self.cursor_pos[0],
-            self.cursor_pos[1],
+            lx,
+            ly,
             sim_w,
             sim_h,
             self.sim.config.box_size,
@@ -1085,12 +1113,18 @@ impl App {
         if !self.paused {
             self.sim.step_n(self.ui_state.steps_per_frame);
             self.last_diag = self.sim.diagnostics();
+            self.ui_state
+                .mol_history
+                .update(&self.last_diag.molecules, self.last_diag.step);
             if self.last_sample_time.elapsed().as_millis() >= 100 {
                 self.ui_state.push_energy(&self.last_diag);
                 self.last_sample_time = Instant::now();
             }
         } else {
             self.last_diag = self.sim.diagnostics();
+            self.ui_state
+                .mol_history
+                .update(&self.last_diag.molecules, self.last_diag.step);
         }
 
         let Some(gpu) = self.gpu.as_mut() else {
@@ -1100,19 +1134,45 @@ impl App {
         let width = gpu.config.width.max(1);
         let height = gpu.config.height.max(1);
         let ppp = gpu.window.scale_factor() as f32;
-        let panel_px = if self.ui_state.panel_open {
-            (315.0 * ppp) as u32
-        } else {
-            0
+
+        // Build egui UI first so the 2D/3D viewport fits strictly below the top molecule strip
+        // and to the left of the right controls panel.
+        let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
+        let mut avail_rect = egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(width as f32 / ppp, height as f32 / ppp),
+        );
+        let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
+            avail_rect = build_ui(ctx, &mut self.sim, &self.last_diag, &mut self.paused, &mut self.ui_state);
+        });
+        gpu.egui_state
+            .handle_platform_output(&gpu.window, full_output.platform_output);
+        let clipped = gpu.egui_ctx.tessellate(full_output.shapes, ppp);
+        let screen_desc = ScreenDescriptor {
+            size_in_pixels: [width, height],
+            pixels_per_point: ppp,
         };
-        let sim_w = width.saturating_sub(panel_px).max(1);
+
+        let vx = (avail_rect.min.x * ppp).max(0.0).round() as u32;
+        let vy = (avail_rect.min.y * ppp).max(0.0).round() as u32;
+        let sim_w = (avail_rect.width() * ppp)
+            .max(1.0)
+            .round()
+            .min(width.saturating_sub(vx) as f32) as u32;
+        let sim_h = (avail_rect.height() * ppp)
+            .max(1.0)
+            .round()
+            .min(height.saturating_sub(vy) as f32) as u32;
+        let sim_w = sim_w.max(1);
+        let sim_h = sim_h.max(1);
+        self.sim_rect = [vx as f32, vy as f32, sim_w as f32, sim_h as f32];
 
         let is_3d = self.sim.config.dimension == 3;
         if is_3d {
             gpu.world3d.ensure_depth_size(&gpu.device, width, height);
             let u3 = self
                 .camera3d
-                .uniforms(sim_w as f32, height as f32, self.sim.config.box_size);
+                .uniforms(sim_w as f32, sim_h as f32, self.sim.config.box_size);
             fill_instances_3d(
                 &self.sim,
                 &self.ui_state,
@@ -1127,24 +1187,11 @@ impl App {
                 &self.bonds3d_inst,
             );
         } else {
-            let uniforms = self.camera.uniforms(sim_w as f32, height as f32, self.sim.config.box_size);
+            let uniforms = self.camera.uniforms(sim_w as f32, sim_h as f32, self.sim.config.box_size);
             fill_instances(&self.sim, &self.ui_state, &mut self.atoms_inst, &mut self.bonds_inst);
             gpu.world
                 .upload(&gpu.device, &gpu.queue, &uniforms, &self.atoms_inst, &self.bonds_inst);
         }
-
-        // Build egui UI
-        let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
-        let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
-            build_ui(ctx, &mut self.sim, &self.last_diag, &mut self.paused, &mut self.ui_state);
-        });
-        gpu.egui_state
-            .handle_platform_output(&gpu.window, full_output.platform_output);
-        let clipped = gpu.egui_ctx.tessellate(full_output.shapes, ppp);
-        let screen_desc = ScreenDescriptor {
-            size_in_pixels: [width, height],
-            pixels_per_point: ppp,
-        };
 
         for (id, delta) in &full_output.textures_delta.set {
             gpu.egui_renderer
@@ -1192,7 +1239,7 @@ impl App {
                 gpu.world3d.encode(
                     &mut encoder,
                     &off_view,
-                    [0, 0, sim_w, height],
+                    [vx, vy, sim_w, sim_h],
                     self.atoms3d_inst.len() as u32,
                     self.bonds3d_inst.len() as u32,
                 );
@@ -1200,7 +1247,7 @@ impl App {
                 gpu.world.encode(
                     &mut encoder,
                     &off_view,
-                    [0, 0, sim_w, height],
+                    [vx, vy, sim_w, sim_h],
                     self.atoms_inst.len() as u32,
                     self.bonds_inst.len() as u32,
                     true,
@@ -1238,7 +1285,7 @@ impl App {
                 gpu.world3d.encode(
                     &mut encoder,
                     &target_view,
-                    [0, 0, sim_w, height],
+                    [vx, vy, sim_w, sim_h],
                     self.atoms3d_inst.len() as u32,
                     self.bonds3d_inst.len() as u32,
                 );
@@ -1246,7 +1293,7 @@ impl App {
                 gpu.world.encode(
                     &mut encoder,
                     &target_view,
-                    [0, 0, sim_w, height],
+                    [vx, vy, sim_w, sim_h],
                     self.atoms_inst.len() as u32,
                     self.bonds_inst.len() as u32,
                     true,
@@ -1557,6 +1604,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut select_atom: Option<SelectTarget> = None;
     let mut panel_open = true;
     let mut show_ui = true;
+    let mut show_mol_strip = true;
+    let mut mol_filter = MoleculeFilter::All;
     let mut builder_open = false;
     let mut forces_open = false;
     let mut panel_scroll_y: Option<f32> = None;
@@ -1606,6 +1655,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "open" | "on" | "true" => true,
                     "closed" | "off" | "false" => false,
                     other => return Err(format!("invalid --panel '{other}' (open|closed)").into()),
+                }
+            }
+            "--mol-strip" => {
+                show_mol_strip = match args.next().ok_or("missing --mol-strip value")?.as_str() {
+                    "open" | "on" | "true" => true,
+                    "closed" | "off" | "false" => false,
+                    other => return Err(format!("invalid --mol-strip '{other}' (on|off)").into()),
+                }
+            }
+            "--mol-filter" => {
+                mol_filter = match args.next().ok_or("missing --mol-filter value")?.as_str() {
+                    "all" => MoleculeFilter::All,
+                    "complete" | "saturated" | "full" => MoleculeFilter::Complete,
+                    other => return Err(format!("invalid --mol-filter '{other}' (all|complete)").into()),
                 }
             }
             "--forces-open" => forces_open = true,
@@ -1659,12 +1722,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: atoms-viewer [--config path | --preset organic|simple|hc|repulsion]\n                    \
+                    "Usage: atoms-viewer [--config path | --preset cho|organic|simple|hc|repulsion]\n                    \
                      [--set key=value ...] [--species SYMBOL:k=v,... ...] [--dump-config out.toml]\n                    \
                      [--periodic] [--steps-per-frame K] [--list-keys]\n\
                      UI / Screenshot control:\n                    \
                      --headless [--steps N] --screenshot out.png [--size WxH]\n                    \
-                     [--panel open|closed | --no-ui] [--builder-open] [--forces-open] [--scroll-panel Y]\n                    \
+                     [--panel open|closed | --no-ui] [--mol-strip on|off] [--mol-filter all|complete]\n                    \
+                     [--builder-open] [--forces-open] [--scroll-panel Y]\n                    \
                      [--color species|charge|speed] [--no-bonds] [--plot A,B] [--open-combo sp_a|sp_b]\n                    \
                      [--dim 2|3] [--orbit YAW,PITCH] [--select ID|auto] [--inspector-pos X,Y]\n                    \
                      [--zoom F] [--pan X,Y | --focus-selected] [--kick ID,SPEED]"
@@ -1719,6 +1783,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 select_atom,
                 panel_open,
                 show_ui,
+                show_mol_strip,
+                mol_filter,
                 builder_open,
                 forces_open,
                 panel_scroll_y,
@@ -1743,6 +1809,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.sim.thermostat_temp = thermostat_temp;
     app.ui_state.steps_per_frame = steps_per_frame.max(1);
     app.ui_state.panel_open = panel_open;
+    app.ui_state.show_mol_strip = show_mol_strip;
+    app.ui_state.mol_filter = mol_filter;
     app.ui_state.builder_open = builder_open;
     if builder_open {
         app.ui_state.draft_config = Some(app.sim.config.clone());

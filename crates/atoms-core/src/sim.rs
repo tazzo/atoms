@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use crate::cell_list::CellList;
 use crate::config::{BoundaryMode, SimConfig};
 use crate::force::{
-    bond_order, elec_kernel, pair_sigma, pair_well_depth, soft_repulsion_scalar, soft_wall_1d,
-    valence_barrier,
+    bond_order, elec_kernel, pair_lock_multiplier, pair_sigma, pair_well_depth,
+    soft_repulsion_scalar, soft_wall_1d, valence_barrier,
 };
 use crate::molecules::{compute_census, MoleculeCensus, UnionFind};
 use crate::rng::Rng;
@@ -262,10 +262,18 @@ impl Simulation {
         }
 
         // Exact energy- & momentum-conserving snap-lock capture and release.
-        if self.config.forces.enable_bonds && self.config.forces.enable_snap {
-            self.update_snap_bonds();
+        let latch_changed = if self.config.forces.enable_bonds && self.config.forces.enable_snap {
+            self.update_snap_bonds()
         } else if !self.locked_bonds.is_empty() {
             self.release_all_locked_bonds();
+            true
+        } else {
+            false
+        };
+        // Keep accelerations and energy breakdown strictly synchronized with the new
+        // locked potential surface before the next Verlet opening half-kick.
+        if latch_changed {
+            self.compute_forces();
         }
 
         // Optional explicit external thermostat (OFF by default so NVE stays strictly exact).
@@ -301,11 +309,12 @@ impl Simulation {
     /// - While locked, if the bond stretches back apart and breaks (bond order <= 0.12),
     ///   its stored energy is released back into equal-and-opposite separating velocity
     ///   along the pair axis (exact conservation of BOTH energy and momentum).
-    fn update_snap_bonds(&mut self) {
+    fn update_snap_bonds(&mut self) -> bool {
         let is_2d = self.config.dimension == 2;
         let is_periodic = self.config.boundary == BoundaryMode::Periodic;
         let box_size = self.config.box_size;
         let alpha = (1.0 - self.config.forces.snap_damping).clamp(0.0, 1.0);
+        let mut changed = false;
 
         // 1. Capture new bonds that dropped into the well with free valence capacity.
         for b in &mut self.bonds {
@@ -340,33 +349,45 @@ impl Simulation {
             let v_par = v_rel.dot(n_hat);
             let e_par = 0.5 * mu * v_par * v_par;
 
-            // Cap absorbed energy at the pair's actual bond depth D_ij so weak bonds
-            // (e.g. O-O ≈ 3.3) store little energy and break easily, while strong bonds
-            // (e.g. O-H ≈ 12.4) absorb much more motion and require strong collisions to break.
-            let d_ij = pair_well_depth(
-                &self.config.forces,
-                &self.config.species[self.particles[b.i].species_idx],
-                &self.config.species[self.particles[b.j].species_idx],
-            );
+            // Cap snap-absorbed kinetic energy at the pair's bond depth D_ij so weak bonds
+            // (e.g. O-O ≈ 3.3) store little motion while strong bonds (e.g. O-H ≈ 12.4)
+            // absorb far more. Additionally bank `latch_energy` to deepen the locked exit
+            // barrier to `bond_lock_mult * D_ij` with ZERO instantaneous energy jump.
+            let si = &self.config.species[self.particles[b.i].species_idx];
+            let sj = &self.config.species[self.particles[b.j].species_idx];
+            let d_ij = pair_well_depth(&self.config.forces, si, sj);
+            let lock_mult = pair_lock_multiplier(&self.config.forces, si, sj);
             let want_absorbed = e_par * (1.0 - alpha * alpha);
-            let absorbed = want_absorbed.min(d_ij);
+            let absorbed = if v_par.abs() > 1e-6 {
+                want_absorbed.min(d_ij)
+            } else {
+                0.0
+            };
+            let latch_energy = (lock_mult - 1.0) * d_ij * b.order;
+            let total_stored = absorbed + latch_energy;
 
-            if v_par.abs() > 1e-6 && absorbed > 1e-12 {
-                let remaining_e = (e_par - absorbed).max(0.0);
-                let target_sign = if v_par >= 0.0 { 1.0 } else { -1.0 };
-                let v_new = target_sign * (2.0 * remaining_e / mu).sqrt();
-                let dv_remove = v_par - v_new;
+            if total_stored > 1e-12 {
+                if absorbed > 1e-12 {
+                    let remaining_e = (e_par - absorbed).max(0.0);
+                    let target_sign = if v_par >= 0.0 { 1.0 } else { -1.0 };
+                    let v_new = target_sign * (2.0 * remaining_e / mu).sqrt();
+                    let dv_remove = v_par - v_new;
 
-                self.particles[b.i].vel -= n_hat * ((mu / mi) * dv_remove);
-                self.particles[b.j].vel += n_hat * ((mu / mj) * dv_remove);
-                if is_2d {
-                    self.particles[b.i].vel.zero_z();
-                    self.particles[b.j].vel.zero_z();
+                    self.particles[b.i].vel -= n_hat * ((mu / mi) * dv_remove);
+                    self.particles[b.j].vel += n_hat * ((mu / mj) * dv_remove);
+                    if is_2d {
+                        self.particles[b.i].vel.zero_z();
+                        self.particles[b.j].vel.zero_z();
+                    }
                 }
-                self.locked_bonds.insert(key, absorbed);
+                // Shift bond potential downward by latch_energy while banking +latch_energy
+                // inside `locked_bonds`, keeping total energy strictly unchanged.
+                self.energy.bond -= latch_energy;
+                self.locked_bonds.insert(key, total_stored);
                 self.bonds_snapped += 1;
                 b.locked = true;
-                b.stored_energy = absorbed;
+                b.stored_energy = total_stored;
+                changed = true;
             }
         }
 
@@ -385,21 +406,28 @@ impl Simulation {
                 delta.zero_z();
             }
             let r = delta.norm();
-            let sigma = pair_sigma(
-                &self.config.species[self.particles[i].species_idx],
-                &self.config.species[self.particles[j].species_idx],
-            );
+            let si = &self.config.species[self.particles[i].species_idx];
+            let sj = &self.config.species[self.particles[j].species_idx];
+            let sigma = pair_sigma(si, sj);
             let (bo, _) = bond_order(r, sigma, self.config.forces.bond_outer);
             if bo <= 0.20 {
-                to_release.push(((i, j), delta, r, stored));
+                let d_ij = pair_well_depth(&self.config.forces, si, sj);
+                let lock_mult = pair_lock_multiplier(&self.config.forces, si, sj);
+                let pe_jump = (lock_mult - 1.0) * d_ij * bo;
+                to_release.push(((i, j), delta, r, stored, pe_jump));
             }
         }
 
-        for (key, delta, r, stored) in to_release {
+        for (key, delta, r, stored, pe_jump) in to_release {
             self.locked_bonds.remove(&key);
             self.bonds_broken += 1;
-            self.energy_released_total += stored;
-            if stored <= 1e-12 || r <= 1e-10 {
+            changed = true;
+            // Potential energy steps up by +pe_jump when the exit barrier disengages;
+            // release the exact remaining stored energy into separating kinetic energy.
+            self.energy.bond += pe_jump;
+            let release_ke = (stored - pe_jump).max(0.0);
+            self.energy_released_total += release_ke;
+            if release_ke <= 1e-12 || r <= 1e-10 {
                 continue;
             }
             let (i, j) = key;
@@ -410,9 +438,9 @@ impl Simulation {
 
             let v_rel = self.particles[i].vel - self.particles[j].vel;
             let v_par = v_rel.dot(n_hat);
-            // Solve 0.5*mu*(v_par + dv)^2 - 0.5*mu*v_par^2 = stored cleanly.
+            // Solve 0.5*mu*(v_par + dv)^2 - 0.5*mu*v_par^2 = release_ke cleanly.
             let target_sign = if v_par >= 0.0 { 1.0 } else { -1.0 };
-            let new_speed = (v_par * v_par + 2.0 * stored / mu).sqrt();
+            let new_speed = (v_par * v_par + 2.0 * release_ke / mu).sqrt();
             let dv = target_sign * new_speed - v_par;
 
             self.particles[i].vel += n_hat * ((mu / mi) * dv);
@@ -424,21 +452,35 @@ impl Simulation {
         }
 
         self.energy.internal = self.locked_bonds.values().sum();
+        changed
     }
 
     fn release_all_locked_bonds(&mut self) {
         let keys: Vec<((usize, usize), f64)> = self.locked_bonds.drain().collect();
         let is_2d = self.config.dimension == 2;
+        let is_periodic = self.config.boundary == BoundaryMode::Periodic;
+        let box_size = self.config.box_size;
         for ((i, j), stored) in keys {
-            if stored <= 1e-12 {
-                continue;
-            }
             let mut delta = self.particles[i].pos - self.particles[j].pos;
+            if is_periodic {
+                delta.x = min_image(delta.x, box_size[0]);
+                delta.y = min_image(delta.y, box_size[1]);
+                if !is_2d {
+                    delta.z = min_image(delta.z, box_size[2]);
+                }
+            }
             if is_2d {
                 delta.zero_z();
             }
             let r = delta.norm();
-            if r <= 1e-10 {
+            let si = &self.config.species[self.particles[i].species_idx];
+            let sj = &self.config.species[self.particles[j].species_idx];
+            let (bo, _) = bond_order(r, pair_sigma(si, sj), self.config.forces.bond_outer);
+            let lock_mult = pair_lock_multiplier(&self.config.forces, si, sj);
+            let pe_jump = (lock_mult - 1.0) * pair_well_depth(&self.config.forces, si, sj) * bo;
+            self.energy.bond += pe_jump;
+            let release_ke = (stored - pe_jump).max(0.0);
+            if release_ke <= 1e-12 || r <= 1e-10 {
                 continue;
             }
             let n_hat = delta * (1.0 / r);
@@ -448,7 +490,7 @@ impl Simulation {
             let v_rel = self.particles[i].vel - self.particles[j].vel;
             let v_par = v_rel.dot(n_hat);
             let target_sign = if v_par >= 0.0 { 1.0 } else { -1.0 };
-            let dv = target_sign * (v_par * v_par + 2.0 * stored / mu).sqrt() - v_par;
+            let dv = target_sign * (v_par * v_par + 2.0 * release_ke / mu).sqrt() - v_par;
             self.particles[i].vel += n_hat * ((mu / mi) * dv);
             self.particles[j].vel -= n_hat * ((mu / mj) * dv);
         }
@@ -618,9 +660,16 @@ impl Simulation {
                 dv_dr += d_rep;
             }
 
-            // (2) Covalent bond-order well + active bond list
+            // (2) Covalent bond-order well (deepened by bond_lock_mult once locked) + active bond list
             if forces.enable_bonds && pc.bo > 0.0 {
-                let d_ij = pair_well_depth(forces, si, sj);
+                let key = if pc.i < pc.j { (pc.i, pc.j) } else { (pc.j, pc.i) };
+                let is_locked = self.locked_bonds.contains_key(&key);
+                let lock_mult = if is_locked {
+                    pair_lock_multiplier(forces, si, sj)
+                } else {
+                    1.0
+                };
+                let d_ij = pair_well_depth(forces, si, sj) * lock_mult;
                 let v_bond = -d_ij * pc.bo;
                 pe_bond += v_bond;
                 dv_dr += -d_ij * pc.dbo_dr;
@@ -631,7 +680,6 @@ impl Simulation {
                 }
 
                 if pc.bo > 0.12 {
-                    let key = if pc.i < pc.j { (pc.i, pc.j) } else { (pc.j, pc.i) };
                     let stored_energy = self.locked_bonds.get(&key).copied().unwrap_or(0.0);
                     self.bonds.push(ActiveBond {
                         i: pc.i,
@@ -640,7 +688,7 @@ impl Simulation {
                         order: pc.bo,
                         bond_energy: v_bond,
                         stored_energy,
-                        locked: self.locked_bonds.contains_key(&key),
+                        locked: is_locked,
                         delta: pc.delta,
                     });
                 }
@@ -1123,6 +1171,7 @@ mod tests {
         cfg.dt = 0.0014;
         cfg.forces.enable_snap = true;
         cfg.forces.snap_damping = 0.85;
+        cfg.forces.bond_lock_mult = 1.0;
         cfg.forces.bond_depth = 8.0;
         cfg.forces.valence_stiffness = 28.0;
         cfg.forces.valence_softness = 0.06;
@@ -1161,6 +1210,7 @@ mod tests {
         cfg.dt = 0.0016;
         cfg.forces.enable_snap = true;
         cfg.forces.snap_damping = 0.85;
+        cfg.forces.bond_lock_mult = 1.0;
         cfg.forces.bond_depth = 8.0;
         cfg.forces.valence_stiffness = 28.0;
         cfg.forces.valence_softness = 0.06;
@@ -1247,6 +1297,7 @@ mod tests {
             cfg.boundary = BoundaryMode::Periodic;
             cfg.box_size = [20.0, 20.0, 20.0];
             cfg.dt = 0.0012;
+            cfg.forces.bond_lock_mult = 1.0;
             cfg.species[0].count = if sp_a == 0 { 1 } else { 0 } + if sp_b == 0 { 1 } else { 0 };
             cfg.species[1].count = if sp_a == 1 { 1 } else { 0 } + if sp_b == 1 { 1 } else { 0 };
             let mut sim = Simulation::new(cfg.clone()).unwrap();
@@ -1310,5 +1361,109 @@ mod tests {
         }
         assert!(max_e < 3e-3, "3D energy drift too large: {max_e:e}");
         assert!(max_p < 1e-10, "3D momentum drift too large: {max_p:e}");
+    }
+
+    #[test]
+    fn asymmetric_exit_barrier_conserves_energy_and_momentum_and_stabilizes() {
+        let make_sim = |mult: f64| {
+            let mut cfg = SimConfig::simple_bonding();
+            cfg.boundary = BoundaryMode::Periodic;
+            cfg.box_size = [22.0, 22.0, 22.0];
+            cfg.dt = 0.0012;
+            cfg.forces.enable_snap = true;
+            cfg.forces.snap_damping = 0.85;
+            cfg.forces.bond_lock_mult = mult;
+            cfg.species[0].count = 1;
+            cfg.species[1].count = 1;
+            let mut sim = Simulation::new(cfg).unwrap();
+            sim.particles[0].pos = Vec3::new(9.6, 11.0, 0.0);
+            sim.particles[1].pos = Vec3::new(12.2, 11.0, 0.0);
+            sim.particles[0].vel = Vec3::new(1.0, 0.0, 0.0);
+            sim.particles[1].vel = Vec3::new(-0.0625, 0.0, 0.0);
+            sim.rebaseline();
+            sim
+        };
+
+        // 1. Medium kick breaks a symmetric (1.0x) bond, but stays trapped behind a 2.0x exit barrier!
+        let mut sym = make_sim(1.0);
+        sym.step_n(1_500);
+        assert_eq!(sym.diagnostics().locked_bond_count, 1);
+        sym.kick_particle(0, -5.8);
+        sym.step_n(1_500);
+        let sym_after = sym.diagnostics();
+
+        let mut asym = make_sim(2.0);
+        asym.step_n(1_500);
+        let locked_asym = asym.diagnostics();
+        assert_eq!(locked_asym.locked_bond_count, 1);
+        assert!(
+            locked_asym.energy_drift_rel.abs() < 2e-3,
+            "latch capture energy jump: {:e}",
+            locked_asym.energy_drift_rel
+        );
+        asym.kick_particle(0, -5.8);
+        asym.step_n(1_500);
+        let asym_mid = asym.diagnostics();
+
+        eprintln!(
+            "exit barrier test: sym(1.0) locked={} | asym(2.0) locked={} (stored={:.2}) drift={:e}",
+            sym_after.locked_bond_count,
+            asym_mid.locked_bond_count,
+            asym_mid.energy.internal,
+            asym_mid.energy_drift_rel
+        );
+        assert_eq!(sym_after.locked_bond_count, 0, "symmetric bond should break at medium kick");
+        assert_eq!(asym_mid.locked_bond_count, 1, "2x exit barrier should keep bond stabilized");
+        assert!(asym_mid.energy_drift_rel.abs() < 2e-3);
+        assert!(asym_mid.momentum_drift < 1e-11);
+
+        // 2. Strong outward kick clears the 2.0x barrier and releases ALL remaining stored energy cleanly!
+        let n_out = asym.particles[0].pos - asym.particles[1].pos;
+        let dir = n_out * (1.0 / n_out.norm());
+        asym.particles[0].vel += dir * 9.5;
+        asym.rebaseline();
+        asym.step_n(1_500);
+        let asym_after = asym.diagnostics();
+        assert_eq!(asym_after.locked_bond_count, 0, "strong kick must break 2x barrier");
+        assert_eq!(asym_after.energy.internal, 0.0, "stored energy must be fully released");
+        assert!(
+            asym_after.energy_drift_rel.abs() < 3e-3,
+            "energy drift across 2x break too large: {:e}",
+            asym_after.energy_drift_rel
+        );
+        assert!(asym_after.momentum_drift < 1e-11);
+    }
+
+    #[test]
+    fn molecule_history_orders_completes_and_ages_out() {
+        use crate::molecules::{compute_census, MoleculeHistory, UnionFind};
+
+        let cfg = SimConfig::simple_bonding();
+        let mut uf = UnionFind::new(5);
+        // Atom 0=H, 1=H, 2=O (complete H2O), 3=O, 4=O (incomplete O2)
+        let sp = vec![0, 0, 1, 1, 1];
+        let mut hist = MoleculeHistory::new(1000);
+
+        let c1 = compute_census(5, &sp, &cfg.species, &[(0, 2), (1, 2), (3, 4)], &mut uf);
+        assert_eq!(c1.complete_molecules, 1);
+        hist.update(&c1, 0);
+        assert_eq!(hist.slots.len(), 2);
+        assert_eq!(hist.slots[0].formula, "H2O");
+        assert!(hist.slots[0].is_complete());
+        assert_eq!(hist.slots[1].formula, "O2");
+        assert!(!hist.slots[1].is_complete());
+
+        // O2 disappears -> stays at the end with count=0 and fades
+        let c2 = compute_census(5, &sp, &cfg.species, &[(0, 2), (1, 2)], &mut uf);
+        hist.update(&c2, 400);
+        assert_eq!(hist.slots.len(), 2);
+        assert_eq!(hist.slots[1].formula, "O2");
+        assert_eq!(hist.slots[1].count, 0);
+        assert!(hist.slots[1].opacity(1000) < 0.50);
+
+        // Past TTL -> evicted cleanly
+        hist.update(&c2, 1200);
+        assert_eq!(hist.slots.len(), 1);
+        assert_eq!(hist.slots[0].formula, "H2O");
     }
 }

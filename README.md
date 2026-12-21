@@ -69,7 +69,8 @@ cargo run --release -p atoms-viewer -- --headless --preset organic --steps 4000 
 - `simple` (`water`): 150 atoms (`H×100`, `O×50`), 2:1 water stoichiometry.
 - `hc` (`hydrocarbons`): 134 atoms (`H×100`, `C×34`), chains, branches, and `CH4`/`C2H6`-style clusters.
 - `repulsion`: 100 identical atoms, smooth repulsion only (Prototype 1 baseline).
-- **Custom presets**: click **`Mix…`** inside the viewer (or `--builder-open`) to edit species counts/properties, add new elements, save to `presets/<name>.toml`, and reload anytime.
+- **Custom presets & pre-built molecules**: click **`Mix…`** inside the viewer (or `--builder-open` / `--open-mol-picker`) to edit species counts/properties, drop any of **16 pre-built intact molecules** (Acqua, Metano, Etano, Propano, Butano, Cicloesano, Etene, Propene, Benzene, Metilbenzene, Aldeide formica, Acetaldeide, Metanolo, Etanolo, Acetone, Metilammina) from a visual dropdown (2D structural mini-diagram on the left, name/formula on the right), use `Zero free` to test a single molecule alone, save/load `presets/*.toml`, or pass `--molecule benzene:1 --molecule water:2` on the CLI.
+- **CPK element colors**: **H** white (`#f2f5fa`), **C** dark gray (`#4d525e`), **O** red (`#f5363b`), **N** azure blue (`#38a3ff`).
 
 ## Roadmap
 

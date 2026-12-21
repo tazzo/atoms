@@ -47,7 +47,7 @@ electronegativity = 0.20
 preferred_angle_deg = 0.0
 angle_stiffness = 0.0
 allow_double_bond = false
-color = [0.94, 0.96, 0.98]
+color = [0.95, 0.96, 0.98]
 count = 120
 
 [[species]]
@@ -60,7 +60,7 @@ electronegativity = 0.50
 preferred_angle_deg = 109.5
 angle_stiffness = 2.0
 allow_double_bond = true
-color = [0.16, 0.82, 0.48]
+color = [0.30, 0.32, 0.37]
 count = 25
 
 [[species]]
@@ -73,5 +73,5 @@ electronegativity = 0.85
 preferred_angle_deg = 104.5
 angle_stiffness = 12.0
 allow_double_bond = true
-color = [0.98, 0.22, 0.26]
+color = [0.96, 0.21, 0.23]
 count = 35

@@ -645,6 +645,7 @@ struct ShotOptions {
     mol_filter: MoleculeFilter,
     highlight_formula: Option<String>,
     builder_open: bool,
+    open_mol_picker: bool,
     forces_open: bool,
     panel_scroll_y: Option<f32>,
     inspector_pos: Option<[f32; 2]>,
@@ -693,6 +694,7 @@ fn render_headless_screenshot(
     ui_state.show_mol_strip = opts.show_mol_strip;
     ui_state.mol_filter = opts.mol_filter;
     ui_state.builder_open = opts.builder_open;
+    ui_state.open_mol_picker = opts.open_mol_picker;
     if opts.builder_open {
         ui_state.draft_config = Some(sim.config.clone());
     }
@@ -1724,6 +1726,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut preset: Option<String> = None;
     let mut set_overrides: Vec<String> = Vec::new();
     let mut species_overrides: Vec<String> = Vec::new();
+    let mut molecule_overrides: Vec<String> = Vec::new();
     let mut dump_config_path: Option<PathBuf> = None;
     let mut periodic_override = false;
     let mut headless = false;
@@ -1737,6 +1740,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut mol_filter = MoleculeFilter::All;
     let mut highlight_formula: Option<String> = None;
     let mut builder_open = false;
+    let mut open_mol_picker = false;
     let mut forces_open = false;
     let mut panel_scroll_y: Option<f32> = None;
     let mut inspector_pos: Option<[f32; 2]> = None;
@@ -1760,6 +1764,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--preset" => preset = Some(args.next().ok_or("missing --preset value")?),
             "--set" => set_overrides.push(args.next().ok_or("missing --set key=value")?),
             "--species" => species_overrides.push(args.next().ok_or("missing --species spec")?),
+            "--molecule" => molecule_overrides.push(args.next().ok_or("missing --molecule ID:COUNT")?),
             "--dump-config" => {
                 dump_config_path = Some(PathBuf::from(args.next().ok_or("missing --dump-config path")?))
             }
@@ -1806,6 +1811,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--forces-open" => forces_open = true,
             "--builder-open" => builder_open = true,
+            "--open-mol-picker" => {
+                builder_open = true;
+                open_mol_picker = true;
+            }
             "--scroll-panel" => panel_scroll_y = Some(args.next().ok_or("missing --scroll-panel value")?.parse()?),
             "--inspector-pos" => inspector_pos = Some(parse_pair_f32(&args.next().ok_or("missing --inspector-pos X,Y")?)?),
             "--color" => {
@@ -1889,6 +1898,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for spec in &species_overrides {
         cfg.apply_species_spec(spec)?;
     }
+    for mspec in &molecule_overrides {
+        cfg.apply_molecule_spec(mspec)?;
+    }
     let has_explicit_box = set_overrides
         .iter()
         .any(|kv| kv.starts_with("box") || kv.starts_with("box_size"));
@@ -1921,6 +1933,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mol_filter,
                 highlight_formula,
                 builder_open,
+                open_mol_picker,
                 forces_open,
                 panel_scroll_y,
                 inspector_pos,
@@ -1956,6 +1969,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.ui_state.mol_filter = mol_filter;
     app.ui_state.highlighted_formula = highlight_formula;
     app.ui_state.builder_open = builder_open;
+    app.ui_state.open_mol_picker = open_mol_picker;
     if builder_open {
         app.ui_state.draft_config = Some(app.sim.config.clone());
     }

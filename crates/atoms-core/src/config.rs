@@ -216,6 +216,12 @@ impl ForceConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MoleculeSpawn {
+    pub template_id: String,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SimConfig {
     /// 2 for 2D mode (z fixed at 0), 3 for 3D mode.
     pub dimension: u8,
@@ -230,6 +236,9 @@ pub struct SimConfig {
     #[serde(default)]
     pub forces: ForceConfig,
     pub species: Vec<SpeciesConfig>,
+    /// Pre-built intact molecules spawned alongside free atoms at start/reset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub molecules: Vec<MoleculeSpawn>,
 }
 
 impl Default for SimConfig {
@@ -265,7 +274,7 @@ impl SimConfig {
                     preferred_angle_deg: 0.0,
                     angle_stiffness: 0.0,
                     allow_double_bond: false,
-                    color: [0.94, 0.96, 0.98],
+                    color: [0.95, 0.96, 0.98],
                     count: 120,
                 },
                 SpeciesConfig {
@@ -278,7 +287,7 @@ impl SimConfig {
                     preferred_angle_deg: 109.5,
                     angle_stiffness: 2.0,
                     allow_double_bond: true,
-                    color: [0.16, 0.82, 0.48],
+                    color: [0.30, 0.32, 0.37],
                     count: 25,
                 },
                 SpeciesConfig {
@@ -291,10 +300,11 @@ impl SimConfig {
                     preferred_angle_deg: 104.5,
                     angle_stiffness: 12.0,
                     allow_double_bond: true,
-                    color: [0.98, 0.22, 0.26],
+                    color: [0.96, 0.21, 0.23],
                     count: 35,
                 },
             ],
+            molecules: Vec::new(),
         }
     }
     /// Prototype 1 baseline: 100 identical atoms with smooth repulsion only.
@@ -326,6 +336,7 @@ impl SimConfig {
                 color: [0.42, 0.72, 0.96],
                 count: 100,
             }],
+            molecules: Vec::new(),
         }
     }
 
@@ -354,7 +365,7 @@ impl SimConfig {
                     preferred_angle_deg: 0.0,
                     angle_stiffness: 0.0,
                     allow_double_bond: false,
-                    color: [0.94, 0.96, 0.98],
+                    color: [0.95, 0.96, 0.98],
                     count: 100,
                 },
                 SpeciesConfig {
@@ -367,10 +378,11 @@ impl SimConfig {
                     preferred_angle_deg: 104.5,
                     angle_stiffness: 12.0,
                     allow_double_bond: true,
-                    color: [0.98, 0.22, 0.26],
+                    color: [0.96, 0.21, 0.23],
                     count: 50,
                 },
             ],
+            molecules: Vec::new(),
         }
     }
 
@@ -399,7 +411,7 @@ impl SimConfig {
                     preferred_angle_deg: 0.0,
                     angle_stiffness: 0.0,
                     allow_double_bond: false,
-                    color: [0.94, 0.96, 0.98],
+                    color: [0.95, 0.96, 0.98],
                     count: 84,
                 },
                 SpeciesConfig {
@@ -412,7 +424,7 @@ impl SimConfig {
                     preferred_angle_deg: 104.5,
                     angle_stiffness: 12.0,
                     allow_double_bond: true,
-                    color: [0.98, 0.22, 0.26],
+                    color: [0.96, 0.21, 0.23],
                     count: 36,
                 },
                 SpeciesConfig {
@@ -425,7 +437,7 @@ impl SimConfig {
                     preferred_angle_deg: 107.0,
                     angle_stiffness: 6.5,
                     allow_double_bond: true,
-                    color: [0.24, 0.56, 1.00],
+                    color: [0.22, 0.64, 1.00],
                     count: 30,
                 },
                 SpeciesConfig {
@@ -438,10 +450,11 @@ impl SimConfig {
                     preferred_angle_deg: 109.5,
                     angle_stiffness: 2.0,
                     allow_double_bond: true,
-                    color: [0.16, 0.82, 0.48],
+                    color: [0.30, 0.32, 0.37],
                     count: 30,
                 },
             ],
+            molecules: Vec::new(),
         }
     }
 
@@ -470,7 +483,7 @@ impl SimConfig {
                     preferred_angle_deg: 0.0,
                     angle_stiffness: 0.0,
                     allow_double_bond: false,
-                    color: [0.94, 0.96, 0.98],
+                    color: [0.95, 0.96, 0.98],
                     count: 100,
                 },
                 SpeciesConfig {
@@ -483,10 +496,11 @@ impl SimConfig {
                     preferred_angle_deg: 109.5,
                     angle_stiffness: 2.0,
                     allow_double_bond: true,
-                    color: [0.16, 0.82, 0.48],
+                    color: [0.30, 0.32, 0.37],
                     count: 34,
                 },
             ],
+            molecules: Vec::new(),
         }
     }
 
@@ -726,6 +740,50 @@ impl SimConfig {
         self.species.iter().map(|s| s.count).sum()
     }
 
+    /// Total number of atoms contributed by pre-built `molecules` entries.
+    pub fn total_template_atoms(&self) -> usize {
+        let mut total = 0usize;
+        for m in &self.molecules {
+            if let Some(tpl) = crate::templates::find_molecule_template(&m.template_id) {
+                total += tpl.atoms.len() * m.count;
+            }
+        }
+        total
+    }
+
+    /// Ensures every element required by `tpl` exists in `self.species` (adding missing ones with `count = 0`).
+    pub fn ensure_species_for_template(&mut self, tpl: &crate::templates::MoleculeTemplate) {
+        for a in &tpl.atoms {
+            if !self.species.iter().any(|s| s.symbol == a.symbol) {
+                self.species.push(crate::templates::canonical_species(a.symbol, 0));
+            }
+        }
+    }
+
+    /// Agent-friendly `--molecule ID:COUNT` helper (e.g. `benzene:1`, `water:5`).
+    pub fn apply_molecule_spec(&mut self, spec: &str) -> Result<(), String> {
+        let (id, cnt_str) = spec
+            .split_once(':')
+            .unwrap_or((spec, "1"));
+        let count: usize = cnt_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid molecule count in '{spec}'"))?;
+        let tpl = crate::templates::find_molecule_template(id)
+            .ok_or_else(|| format!("unknown molecule template '{id}'"))?;
+        self.ensure_species_for_template(&tpl);
+        if let Some(existing) = self.molecules.iter_mut().find(|m| m.template_id == tpl.id) {
+            existing.count = count;
+        } else if count > 0 {
+            self.molecules.push(MoleculeSpawn {
+                template_id: tpl.id.to_string(),
+                count,
+            });
+        }
+        self.molecules.retain(|m| m.count > 0);
+        Ok(())
+    }
+
     pub fn max_radius(&self) -> f64 {
         self.species
             .iter()
@@ -737,8 +795,13 @@ impl SimConfig {
         if self.dimension != 2 && self.dimension != 3 {
             return Err(format!("dimension must be 2 or 3, got {}", self.dimension));
         }
-        if self.species.is_empty() || self.total_particles() == 0 {
-            return Err("must define at least one species with count > 0".into());
+        for m in &self.molecules {
+            if m.count > 0 && crate::templates::find_molecule_template(&m.template_id).is_none() {
+                return Err(format!("unknown molecule template '{}'", m.template_id));
+            }
+        }
+        if self.species.is_empty() || (self.total_particles() == 0 && self.total_template_atoms() == 0) {
+            return Err("must define at least one species or pre-built molecule with count > 0".into());
         }
         for s in &self.species {
             if s.mass <= 0.0 || !s.mass.is_finite() {

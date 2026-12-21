@@ -3,7 +3,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use atoms_core::force::{bare_pair_potential, effective_pair_potential, pair_bond_cutoff, pair_sigma};
-use atoms_core::{BoundaryMode, Diagnostics, MoleculeHistory, SimConfig, Simulation, SpeciesConfig};
+use atoms_core::{
+    builtin_molecule_templates, canonical_species, find_molecule_template, BoundaryMode,
+    Diagnostics, MoleculeHistory, MoleculeTemplate, SimConfig, Simulation, SpeciesConfig,
+};
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +33,9 @@ pub struct EnergySample {
 pub struct UiState {
     pub panel_open: bool,
     pub builder_open: bool,
+    pub selected_tpl_idx: usize,
+    pub add_mol_count: usize,
+    pub open_mol_picker: bool,
     pub draft_config: Option<SimConfig>,
     pub preset_name: String,
     pub saved_presets: Vec<PathBuf>,
@@ -66,6 +72,9 @@ impl UiState {
         Self {
             panel_open: true,
             builder_open: false,
+            selected_tpl_idx: 0,
+            add_mol_count: 1,
+            open_mol_picker: false,
             draft_config: None,
             preset_name: "custom-mix".into(),
             saved_presets: list_saved_presets(),
@@ -833,12 +842,115 @@ pub fn build_ui(
                         });
                     }
                     ui.label(
-                        RichText::new(format!("Total: {} atoms", draft.total_particles()))
-                            .monospace()
-                            .small()
-                            .weak(),
+                        RichText::new(format!(
+                            "Free: {}  •  In molecules: {}  •  Total: {} atoms",
+                            draft.total_particles(),
+                            draft.total_template_atoms(),
+                            draft.total_particles() + draft.total_template_atoms()
+                        ))
+                        .monospace()
+                        .small()
+                        .weak(),
                     );
+                    if draft.total_particles() > 0 && ui.small_button("Zero free").on_hover_text("Set all free atoms to 0 so you can test single pre-built molecules alone").clicked() {
+                        for sp in &mut draft.species {
+                            sp.count = 0;
+                        }
+                    }
                 });
+
+                // Pre-built Molecules Picker (left: drawn structure, right: name & formula)
+                ui.separator();
+                ui.label(RichText::new("Pre-built Molecules").strong());
+                let templates = builtin_molecule_templates();
+                if ui_state.selected_tpl_idx >= templates.len() {
+                    ui_state.selected_tpl_idx = 0;
+                }
+                let cur_tpl = &templates[ui_state.selected_tpl_idx];
+
+                ui.horizontal(|ui| {
+                    // Selected preview badge on the left of the dropdown
+                    draw_molecule_mini(ui, cur_tpl, Vec2::new(40.0, 26.0));
+                    let picker_id = ui.make_persistent_id(egui::Id::new("mol_tpl_picker"));
+                    if ui_state.open_mol_picker {
+                        ui_state.open_mol_picker = false;
+                        ui.memory_mut(|m| m.open_popup(picker_id.with("popup")));
+                    }
+                    egui::ComboBox::from_id_salt("mol_tpl_picker")
+                        .width(245.0)
+                        .height(340.0)
+                        .selected_text(format!("{} ({})", cur_tpl.name, cur_tpl.formula))
+                        .show_ui(ui, |ui| {
+                            for (idx, tpl) in templates.iter().enumerate() {
+                                let is_sel = idx == ui_state.selected_tpl_idx;
+                                let row_resp = ui
+                                    .horizontal(|ui| {
+                                        draw_molecule_mini(ui, tpl, Vec2::new(44.0, 28.0));
+                                        let label = RichText::new(format!(
+                                            "{}  ({})",
+                                            tpl.name, tpl.formula
+                                        ))
+                                        .strong();
+                                        let sub = RichText::new(tpl.category.label())
+                                            .small()
+                                            .weak();
+                                        ui.vertical(|ui| {
+                                            ui.set_min_width(175.0);
+                                            if ui.selectable_label(is_sel, label).clicked() {
+                                                ui_state.selected_tpl_idx = idx;
+                                                ui.close_menu();
+                                            }
+                                            ui.label(sub);
+                                        });
+                                    })
+                                    .response;
+                                if row_resp.clicked() {
+                                    ui_state.selected_tpl_idx = idx;
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                            }
+                        });
+                    ui.label(RichText::new("×").weak());
+                    ui.add(egui::DragValue::new(&mut ui_state.add_mol_count).speed(0.2).range(1..=40));
+                    if ui.button("+ Add").clicked() {
+                        let spec = format!("{}:{}", cur_tpl.id, ui_state.add_mol_count);
+                        let _ = draft.apply_molecule_spec(&spec);
+                    }
+                });
+
+                if !draft.molecules.is_empty() {
+                    ui.add_space(4.0);
+                    let mut remove_mol_idx: Option<usize> = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt("queued_molecules_scroll")
+                        .max_height(130.0)
+                        .show(ui, |ui| {
+                            for (idx, m) in draft.molecules.iter_mut().enumerate() {
+                                let Some(tpl) = find_molecule_template(&m.template_id) else {
+                                    continue;
+                                };
+                                ui.horizontal(|ui| {
+                                    draw_molecule_mini(ui, &tpl, Vec2::new(38.0, 24.0));
+                                    ui.label(
+                                        RichText::new(format!("{} ({})", tpl.name, tpl.formula))
+                                            .strong(),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("Del").clicked() {
+                                            remove_mol_idx = Some(idx);
+                                        }
+                                        ui.add(egui::DragValue::new(&mut m.count).speed(0.2).range(0..=50));
+                                        ui.label(RichText::new("×").small().weak());
+                                    });
+                                });
+                            }
+                        });
+                    if let Some(i) = remove_mol_idx {
+                        draft.molecules.remove(i);
+                    }
+                    draft.molecules.retain(|m| m.count > 0);
+                }
 
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -926,6 +1038,59 @@ pub fn build_ui(
     }
 
     sim_rect
+}
+
+fn draw_molecule_mini(ui: &mut egui::Ui, tpl: &MoleculeTemplate, size: Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(10, 14, 21));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, Color32::from_rgb(44, 54, 72)),
+        egui::StrokeKind::Inside,
+    );
+
+    let half_w = 0.5 * (rect.width() - 9.0).max(6.0);
+    let half_h = 0.5 * (rect.height() - 8.0).max(6.0);
+    let scale = half_w.min(half_h);
+    let c = rect.center();
+    let to_pt = |p: [f32; 2]| Pos2::new(c.x + p[0] * scale, c.y + p[1] * scale);
+
+    // Draw bonds first (double bonds rendered as twin parallel lines!)
+    for b in &tpl.bonds {
+        let pa = to_pt(tpl.atoms[b.a].pos2d);
+        let pb = to_pt(tpl.atoms[b.b].pos2d);
+        if b.order >= 2 {
+            let d = pb - pa;
+            let len = d.length().max(0.001);
+            let n = Vec2::new(-d.y / len, d.x / len) * 1.45;
+            let st = Stroke::new(1.1_f32, Color32::from_rgb(165, 182, 208));
+            painter.line_segment([pa + n, pb + n], st);
+            painter.line_segment([pa - n, pb - n], st);
+        } else {
+            painter.line_segment([pa, pb], Stroke::new(1.25_f32, Color32::from_rgb(138, 152, 174)));
+        }
+    }
+
+    // Draw atoms using the canonical CPK colors (H white, C dark gray + rim, O red, N azure)
+    for a in &tpl.atoms {
+        let sp = canonical_species(a.symbol, 0);
+        let col = Color32::from_rgb(
+            (sp.color[0] * 255.0) as u8,
+            (sp.color[1] * 255.0) as u8,
+            (sp.color[2] * 255.0) as u8,
+        );
+        let r = match a.symbol {
+            "H" => 2.1_f32,
+            _ => 3.3_f32,
+        };
+        let pt = to_pt(a.pos2d);
+        painter.circle_filled(pt, r, col);
+        if a.symbol == "C" {
+            painter.circle_stroke(pt, r, Stroke::new(0.75_f32, Color32::from_rgb(135, 142, 156)));
+        }
+    }
 }
 
 fn list_saved_presets() -> Vec<PathBuf> {

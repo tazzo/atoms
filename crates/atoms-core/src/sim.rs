@@ -244,7 +244,7 @@ impl Simulation {
     pub fn new(config: SimConfig) -> Result<Self, String> {
         config.validate()?;
         let mut rng = Rng::new(config.seed);
-        let particles = spawn_particles(&config, &mut rng);
+        let (particles, spawned_bonds) = spawn_particles(&config, &mut rng);
         let n = particles.len();
 
         let mut sim = Self {
@@ -286,6 +286,7 @@ impl Simulation {
             use_cell_list: true,
         };
 
+        sim.lock_spawned_bonds(&spawned_bonds);
         sim.compute_forces();
         sim.rebaseline();
         Ok(sim)
@@ -293,7 +294,8 @@ impl Simulation {
 
     pub fn reset(&mut self) {
         let mut rng = Rng::new(self.config.seed);
-        self.particles = spawn_particles(&self.config, &mut rng);
+        let (particles, spawned_bonds) = spawn_particles(&self.config, &mut rng);
+        self.particles = particles;
         let n = self.particles.len();
         self.rng = rng;
         self.phi_scratch.resize(n, 0.0);
@@ -307,8 +309,66 @@ impl Simulation {
         self.profiler.reset();
         self.step_count = 0;
         self.time = 0.0;
+        self.lock_spawned_bonds(&spawned_bonds);
         self.compute_forces();
         self.rebaseline();
+    }
+
+    /// Locks pre-built molecule template bonds (including real double bonds) with their
+    /// exact physical latch reservoir so they stay stable immediately from step 0.
+    fn lock_spawned_bonds(&mut self, spawned_bonds: &[(usize, usize, u8)]) {
+        if spawned_bonds.is_empty() || !self.config.forces.enable_bonds || !self.config.forces.enable_snap {
+            return;
+        }
+        let is_2d = self.config.dimension == 2;
+        let is_periodic = self.config.boundary == BoundaryMode::Periodic;
+        let box_size = self.config.box_size;
+        for &(a, b, order) in spawned_bonds {
+            let (i, j) = if a < b { (a, b) } else { (b, a) };
+            let mult = if order >= 2
+                && self.config.forces.enable_double_bonds
+                && self.config.species[self.particles[i].species_idx].allow_double_bond
+                && self.config.species[self.particles[j].species_idx].allow_double_bond
+            {
+                2
+            } else {
+                1
+            };
+            self.locked_bonds.insert(
+                (i, j),
+                LockedBond {
+                    stored: 0.0,
+                    multiplicity: mult,
+                },
+            );
+        }
+        // Evaluate bond orders once so every spawned bond banks its exact latch energy.
+        for &(a, b, _) in spawned_bonds {
+            let (i, j) = if a < b { (a, b) } else { (b, a) };
+            let mut delta = self.particles[i].pos - self.particles[j].pos;
+            if is_periodic {
+                delta.x = min_image(delta.x, box_size[0]);
+                delta.y = min_image(delta.y, box_size[1]);
+                if !is_2d {
+                    delta.z = min_image(delta.z, box_size[2]);
+                }
+            }
+            if is_2d {
+                delta.zero_z();
+            }
+            let r = delta.norm();
+            let pp = PairParams::from_config(
+                &self.config,
+                self.particles[i].species_idx,
+                self.particles[j].species_idx,
+            );
+            let (bo, _) = bond_order(r, pp.sigma, pp.outer);
+            if let Some(lb) = self.locked_bonds.get_mut(&(i, j)) {
+                let eff_mult = pp.lock_mult * bond_multiplicity_factor(lb.multiplicity);
+                let latch = ((eff_mult - 1.0) * pp.d_ij * bo).max(0.0);
+                lb.stored = latch;
+            }
+        }
     }
 
     /// Recomputes forces and resets baseline energy/momentum after live parameter edits.
@@ -1381,20 +1441,11 @@ impl Simulation {
     }
 }
 
-fn spawn_particles(config: &SimConfig, rng: &mut Rng) -> Vec<Particle> {
-    let mut species_pool: Vec<usize> = Vec::with_capacity(config.total_particles());
-    for (idx, sp) in config.species.iter().enumerate() {
-        for _ in 0..sp.count {
-            species_pool.push(idx);
-        }
-    }
-    // Fisher-Yates shuffle so species are well mixed on the lattice.
-    for i in (1..species_pool.len()).rev() {
-        let j = (rng.next_u64() as usize) % (i + 1);
-        species_pool.swap(i, j);
-    }
+fn spawn_particles(config: &SimConfig, rng: &mut Rng) -> (Vec<Particle>, Vec<(usize, usize, u8)>) {
+    let mut particles = Vec::with_capacity(config.total_particles() + config.total_template_atoms());
+    let mut spawned_bonds: Vec<(usize, usize, u8)> = Vec::new();
+    let mut occupied: Vec<(Vec3, f64)> = Vec::new();
 
-    let n = species_pool.len();
     let is_2d = config.dimension == 2;
     let max_r = config.max_radius();
     let margin = if config.boundary == BoundaryMode::SoftWalls {
@@ -1410,9 +1461,147 @@ fn spawn_particles(config: &SimConfig, rng: &mut Rng) -> Vec<Particle> {
     let min_z = margin;
     let max_z = (config.box_size[2] - margin).max(min_z + 0.2);
 
-    let mut particles = Vec::with_capacity(n);
+    // 1. Spawn pre-built intact molecules first with random rigid orientation and non-overlapping centers.
+    for m in &config.molecules {
+        if m.count == 0 {
+            continue;
+        }
+        let Some(tpl) = crate::templates::find_molecule_template(&m.template_id) else {
+            continue;
+        };
+        let mol_r = tpl
+            .atoms
+            .iter()
+            .map(|a| {
+                let d = (a.pos3d[0] * a.pos3d[0] + a.pos3d[1] * a.pos3d[1] + a.pos3d[2] * a.pos3d[2]).sqrt();
+                let r = config
+                    .species
+                    .iter()
+                    .find(|s| s.symbol == a.symbol)
+                    .map_or(0.5, |s| s.radius);
+                d + r
+            })
+            .fold(0.7_f64, f64::max);
 
-    if is_2d {
+        for _ in 0..m.count {
+            let pad = mol_r + 0.25;
+            let lo_x = (min_x + pad).min(0.5 * config.box_size[0] - 0.1);
+            let hi_x = (max_x - pad).max(lo_x + 0.1);
+            let lo_y = (min_y + pad).min(0.5 * config.box_size[1] - 0.1);
+            let hi_y = (max_y - pad).max(lo_y + 0.1);
+            let lo_z = (min_z + pad).min(0.5 * config.box_size[2] - 0.1);
+            let hi_z = (max_z - pad).max(lo_z + 0.1);
+
+            let mut center = Vec3::new(
+                0.5 * config.box_size[0],
+                0.5 * config.box_size[1],
+                if is_2d { 0.0 } else { 0.5 * config.box_size[2] },
+            );
+            if !occupied.is_empty() {
+                let mut placed = false;
+                for _attempt in 0..200 {
+                    let cand = Vec3::new(
+                        rng.range(lo_x, hi_x),
+                        rng.range(lo_y, hi_y),
+                        if is_2d { 0.0 } else { rng.range(lo_z, hi_z) },
+                    );
+                    if occupied.iter().all(|(c, r)| (cand - *c).norm() >= r + mol_r + 0.45) {
+                        center = cand;
+                        placed = true;
+                        break;
+                    }
+                }
+                if !placed {
+                    center = Vec3::new(
+                        rng.range(lo_x, hi_x),
+                        rng.range(lo_y, hi_y),
+                        if is_2d { 0.0 } else { rng.range(lo_z, hi_z) },
+                    );
+                }
+            }
+            occupied.push((center, mol_r));
+
+            // Random orientation (2D rotation around Z; 3D yaw+pitch rotation).
+            let yaw = rng.range(0.0, std::f64::consts::TAU);
+            let pitch = if is_2d { 0.0 } else { rng.range(-0.9, 0.9) };
+            let (cy, sy) = (yaw.cos(), yaw.sin());
+            let (cp, sin_p) = (pitch.cos(), pitch.sin());
+
+            let total_mass: f64 = tpl
+                .atoms
+                .iter()
+                .map(|a| {
+                    config
+                        .species
+                        .iter()
+                        .find(|s| s.symbol == a.symbol)
+                        .map_or(1.0, |s| s.mass)
+                })
+                .sum::<f64>()
+                .max(1.0);
+            let speed = config.initial_speed * rng.range(0.35, 1.05) / total_mass.sqrt();
+            let mol_vel = if is_2d {
+                let a = rng.range(0.0, std::f64::consts::TAU);
+                Vec3::new(speed * a.cos(), speed * a.sin(), 0.0)
+            } else {
+                let phi = rng.range(0.0, std::f64::consts::TAU);
+                let ct = rng.range(-1.0, 1.0);
+                let st = (1.0 - ct * ct).sqrt();
+                Vec3::new(speed * st * phi.cos(), speed * st * phi.sin(), speed * ct)
+            };
+
+            let base_idx = particles.len();
+            for a in &tpl.atoms {
+                let Some(sp_idx) = config.species.iter().position(|s| s.symbol == a.symbol) else {
+                    continue;
+                };
+                let sp = &config.species[sp_idx];
+                // Rotate local atom offset
+                let x0 = a.pos3d[0];
+                let y0 = a.pos3d[1];
+                let z0 = if is_2d { 0.0 } else { a.pos3d[2] };
+                let x1 = x0 * cy - y0 * sy;
+                let y1 = x0 * sy + y0 * cy;
+                let (rx, ry, rz) = if is_2d {
+                    (x1, y1, 0.0)
+                } else {
+                    let y2 = y1 * cp - z0 * sin_p;
+                    let z2 = y1 * sin_p + z0 * cp;
+                    (x1, y2, z2)
+                };
+                particles.push(Particle {
+                    pos: Vec3::new(center.x + rx, center.y + ry, if is_2d { 0.0 } else { center.z + rz }),
+                    vel: mol_vel,
+                    acc: Vec3::ZERO,
+                    mass: sp.mass,
+                    radius: sp.radius,
+                    species_idx: sp_idx,
+                    coordination: 0.0,
+                    charge: 0.0,
+                    elec_potential: 0.0,
+                });
+            }
+            for b in &tpl.bonds {
+                spawned_bonds.push((base_idx + b.a, base_idx + b.b, b.order));
+            }
+        }
+    }
+
+    // 2. Spawn free atoms mixed on a lattice (skipping spots occupied by pre-built molecules).
+    let mut species_pool: Vec<usize> = Vec::with_capacity(config.total_particles());
+    for (idx, sp) in config.species.iter().enumerate() {
+        for _ in 0..sp.count {
+            species_pool.push(idx);
+        }
+    }
+    // Fisher-Yates shuffle so species are well mixed on the lattice.
+    for i in (1..species_pool.len()).rev() {
+        let j = (rng.next_u64() as usize) % (i + 1);
+        species_pool.swap(i, j);
+    }
+
+    let n = species_pool.len();
+    if n > 0 && is_2d {
         let side = (n as f64).sqrt().ceil() as usize;
         let rows = (n + side - 1) / side;
         let dx = (max_x - min_x) / side.max(1) as f64;
@@ -1423,15 +1612,27 @@ fn spawn_particles(config: &SimConfig, rng: &mut Rng) -> Vec<Particle> {
             let sp = &config.species[sp_idx];
             let ix = idx % side;
             let iy = idx / side;
-            let x = min_x + (ix as f64 + 0.5) * dx + rng.range(-jitter, jitter);
-            let y = min_y + (iy as f64 + 0.5) * dy + rng.range(-jitter, jitter);
+            let mut pos = Vec3::new(
+                min_x + (ix as f64 + 0.5) * dx + rng.range(-jitter, jitter),
+                min_y + (iy as f64 + 0.5) * dy + rng.range(-jitter, jitter),
+                0.0,
+            );
+            if !occupied.is_empty() && occupied.iter().any(|(c, r)| (pos - *c).norm() < r + sp.radius + 0.35) {
+                for _ in 0..40 {
+                    let cand = Vec3::new(rng.range(min_x, max_x), rng.range(min_y, max_y), 0.0);
+                    if occupied.iter().all(|(c, r)| (cand - *c).norm() >= r + sp.radius + 0.35) {
+                        pos = cand;
+                        break;
+                    }
+                }
+            }
 
             let angle = rng.range(0.0, std::f64::consts::TAU);
             let speed = config.initial_speed * rng.range(0.4, 1.3) / sp.mass.sqrt();
             let vel = Vec3::new(speed * angle.cos(), speed * angle.sin(), 0.0);
 
             particles.push(Particle {
-                pos: Vec3::new(x, y, 0.0),
+                pos,
                 vel,
                 acc: Vec3::ZERO,
                 mass: sp.mass,
@@ -1442,7 +1643,7 @@ fn spawn_particles(config: &SimConfig, rng: &mut Rng) -> Vec<Particle> {
                 elec_potential: 0.0,
             });
         }
-    } else {
+    } else if n > 0 {
         let side = (n as f64).cbrt().ceil() as usize;
         let layer = side * side;
         let dx = (max_x - min_x) / side.max(1) as f64;
@@ -1455,9 +1656,24 @@ fn spawn_particles(config: &SimConfig, rng: &mut Rng) -> Vec<Particle> {
             let ix = idx % side;
             let iy = (idx / side) % side;
             let iz = idx / layer;
-            let x = min_x + (ix as f64 + 0.5) * dx + rng.range(-jitter, jitter);
-            let y = min_y + (iy as f64 + 0.5) * dy + rng.range(-jitter, jitter);
-            let z = min_z + (iz as f64 + 0.5) * dz + rng.range(-jitter, jitter);
+            let mut pos = Vec3::new(
+                min_x + (ix as f64 + 0.5) * dx + rng.range(-jitter, jitter),
+                min_y + (iy as f64 + 0.5) * dy + rng.range(-jitter, jitter),
+                min_z + (iz as f64 + 0.5) * dz + rng.range(-jitter, jitter),
+            );
+            if !occupied.is_empty() && occupied.iter().any(|(c, r)| (pos - *c).norm() < r + sp.radius + 0.35) {
+                for _ in 0..40 {
+                    let cand = Vec3::new(
+                        rng.range(min_x, max_x),
+                        rng.range(min_y, max_y),
+                        rng.range(min_z, max_z),
+                    );
+                    if occupied.iter().all(|(c, r)| (cand - *c).norm() >= r + sp.radius + 0.35) {
+                        pos = cand;
+                        break;
+                    }
+                }
+            }
 
             let phi = rng.range(0.0, std::f64::consts::TAU);
             let cos_theta = rng.range(-1.0, 1.0);
@@ -1470,7 +1686,7 @@ fn spawn_particles(config: &SimConfig, rng: &mut Rng) -> Vec<Particle> {
             );
 
             particles.push(Particle {
-                pos: Vec3::new(x, y, z),
+                pos,
                 vel,
                 acc: Vec3::ZERO,
                 mass: sp.mass,
@@ -1498,7 +1714,7 @@ fn spawn_particles(config: &SimConfig, rng: &mut Rng) -> Vec<Particle> {
         }
     }
 
-    particles
+    (particles, spawned_bonds)
 }
 
 #[inline]
@@ -1904,6 +2120,42 @@ mod tests {
         }
         assert!(max_e < 3e-3, "3D energy drift too large: {max_e:e}");
         assert!(max_p < 1e-10, "3D momentum drift too large: {max_p:e}");
+    }
+
+    #[test]
+    fn spawning_single_benzene_and_acetone_stays_intact() {
+        let mut cfg = SimConfig::carbohydrates();
+        cfg.dimension = 3;
+        cfg.box_size = [18.0, 18.0, 18.0];
+        cfg.boundary = BoundaryMode::Periodic;
+        for sp in &mut cfg.species {
+            sp.count = 0;
+        }
+        cfg.apply_molecule_spec("benzene:1").unwrap();
+        cfg.apply_molecule_spec("acetone:1").unwrap();
+        cfg.apply_molecule_spec("methylamine:1").unwrap();
+        cfg.validate().unwrap();
+
+        let mut sim = Simulation::new(cfg).unwrap();
+        // 12 (benzene) + 10 (acetone) + 7 (methylamine) = 29 atoms
+        assert_eq!(sim.particles.len(), 29);
+        let d0 = sim.diagnostics();
+        assert_eq!(d0.molecules.bonded_molecules, 3, "all 3 spawned molecules must be bonded");
+        assert!(d0.double_bond_count >= 4, "expected Kekulé C=C (3) + C=O (1), got {}", d0.double_bond_count);
+
+        sim.step_n(2_000);
+        let d1 = sim.diagnostics();
+        assert_eq!(d1.molecules.bonded_molecules, 3, "all 3 molecules must stay intact after 2000 steps");
+        assert!(
+            d1.energy_drift_rel.abs() < 5e-3,
+            "energy drift too large on pre-built molecules: {:e}",
+            d1.energy_drift_rel
+        );
+        assert!(
+            d1.momentum_drift < 1e-10,
+            "momentum drift too large on pre-built molecules: {:e}",
+            d1.momentum_drift
+        );
     }
 
     #[test]

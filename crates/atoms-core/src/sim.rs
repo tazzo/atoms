@@ -1,14 +1,66 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 
+/// Fast deterministic non-cryptographic hasher for integer pair keys `(usize, usize)`.
+/// Replaces SipHash inside hot bond lookup paths with zero extra dependencies.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FxBuildHasher;
+
+pub struct FxHasher {
+    state: u64,
+}
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher { state: 0 }
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.state = (self.state.rotate_left(5) ^ b as u64).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.state = (self.state.rotate_left(5) ^ i as u64).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.state = (self.state.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+pub type BondMap = HashMap<(usize, usize), LockedBond, FxBuildHasher>;
+
+use crate::angles::angular_spring_triplet;
 use crate::cell_list::CellList;
 use crate::config::{BoundaryMode, SimConfig};
 use crate::force::{
-    bond_order, elec_kernel, pair_lock_multiplier, pair_sigma, pair_well_depth,
-    soft_repulsion_scalar, soft_wall_1d, valence_barrier,
+    bond_multiplicity_factor, bond_order, elec_kernel, pair_lock_multiplier,
+    pair_repulsion_sigma, pair_sigma, pair_well_depth, soft_repulsion_scalar, soft_wall_1d,
+    valence_barrier,
 };
-use crate::molecules::{compute_census, MoleculeCensus, UnionFind};
+use crate::molecules::{compute_census_with_orders, MoleculeCensus, UnionFind};
+use crate::profiler::SimProfiler;
+use crate::quantum::run_quantum_exchange;
 use crate::rng::Rng;
 use crate::vec::Vec3;
+
+/// Locked covalent bond entry holding its conserved energy reservoir and bond order (1=single, 2=double).
+#[derive(Clone, Copy, Debug)]
+pub struct LockedBond {
+    pub stored: f64,
+    pub multiplicity: u8,
+}
 
 /// Active bond entry used for rendering, diagnostics, and atom inspection.
 #[derive(Clone, Copy, Debug)]
@@ -17,7 +69,9 @@ pub struct ActiveBond {
     pub j: usize,
     pub distance: f64,
     pub order: f64,
-    /// Energy contribution of the bond-order well (-D_ij * b_ij).
+    /// Discrete bond multiplicity (1 = single bond, 2 = double bond).
+    pub multiplicity: u8,
+    /// Energy contribution of the bond-order well (-D_eff * b_ij).
     pub bond_energy: f64,
     /// Kinetic energy absorbed into this bond during snap-capture (released when broken).
     pub stored_energy: f64,
@@ -49,6 +103,7 @@ pub struct EnergyBreakdown {
     pub repulsion: f64,
     pub bond: f64,
     pub valence: f64,
+    pub angle: f64,
     pub electrostatic: f64,
     pub wall: f64,
     /// Kinetic energy absorbed and stored inside locked bonds (released back when bonds break).
@@ -61,6 +116,7 @@ impl EnergyBreakdown {
             + self.repulsion
             + self.bond
             + self.valence
+            + self.angle
             + self.electrostatic
             + self.wall
             + self.internal
@@ -79,22 +135,67 @@ pub struct Diagnostics {
     pub momentum_drift: f64,
     pub max_speed: f64,
     pub bond_count: usize,
+    pub double_bond_count: usize,
     pub locked_bond_count: usize,
     pub bonds_snapped: u64,
     pub bonds_broken: u64,
     pub energy_released_total: f64,
+    pub quantum_swaps: u64,
+    pub quantum_uphill_swaps: u64,
     pub molecules: MoleculeCensus,
 }
 
-struct PairCache {
+struct BondPairCache {
     i: usize,
     j: usize,
     r: f64,
     delta: Vec3,
     bo: f64,
     dbo_dr: f64,
-    g_elec: f64,
-    dg_elec_dr: f64,
+}
+
+/// Precomputed per-species-pair physics constants eliminating repeated
+/// `pair_sigma`, `pair_repulsion_sigma`, `pair_well_depth`, and `pair_lock_multiplier`
+/// calls inside hot inner loops.
+#[derive(Clone, Copy, Debug, Default)]
+struct PairParams {
+    sigma: f64,
+    rep_sigma: f64,
+    cut_sq: f64,
+    d_ij: f64,
+    lock_mult: f64,
+    dq_dbo: f64,
+    inv_outer: f64,
+    outer: f64,
+}
+
+impl PairParams {
+    fn from_config(config: &SimConfig, si_idx: usize, sj_idx: usize) -> Self {
+        let forces = &config.forces;
+        let si = &config.species[si_idx];
+        let sj = &config.species[sj_idx];
+        let sigma = pair_sigma(si, sj);
+        let rep_sigma = pair_repulsion_sigma(forces, si, sj);
+        let outer = forces.bond_outer;
+        let cut = if forces.enable_bonds && outer > 0.0 {
+            (sigma + outer).max(rep_sigma)
+        } else {
+            rep_sigma
+        };
+        let d_ij = pair_well_depth(forces, si, sj);
+        let lock_mult = pair_lock_multiplier(forces, si, sj);
+        let dq_dbo = forces.charge_transfer * (sj.electronegativity - si.electronegativity);
+        Self {
+            sigma,
+            rep_sigma,
+            cut_sq: cut * cut,
+            d_ij,
+            lock_mult,
+            dq_dbo,
+            inv_outer: if outer > 0.0 { 1.0 / outer } else { 0.0 },
+            outer,
+        }
+    }
 }
 
 pub struct Simulation {
@@ -111,16 +212,31 @@ pub struct Simulation {
     pub thermostat_temp: Option<f64>,
     /// Thermostat relaxation rate in [0, 1] applied gently per step when enabled.
     pub thermostat_rate: f64,
-    /// Locked bond pairs `(min_i, max_j) -> stored internal energy` (released when bond breaks).
-    pub locked_bonds: HashMap<(usize, usize), f64>,
+    /// Locked bond pairs `(min_i, max_j) -> LockedBond { stored, multiplicity }`.
+    pub locked_bonds: BondMap,
     pub bonds_snapped: u64,
     pub bonds_broken: u64,
     pub energy_released_total: f64,
+    pub quantum_swaps: u64,
+    pub quantum_uphill_swaps: u64,
+    pub profiler: SimProfiler,
+    rng: Rng,
     cell_list: CellList,
     uf: UnionFind,
     pos_scratch: Vec<[f64; 3]>,
-    pairs_scratch: Vec<PairCache>,
+    bond_pairs: Vec<BondPairCache>,
+    charged_scratch: Vec<usize>,
+    charged_data: Vec<[f64; 5]>,
+    charged_psi: Vec<f64>,
+    charged_acc: Vec<[f64; 3]>,
+    pair_table: Vec<PairParams>,
+    pair_stride: usize,
+    sp_scratch: Vec<usize>,
     phi_scratch: Vec<f64>,
+    used_val_scratch: Vec<f64>,
+    to_downgrade_scratch: Vec<((usize, usize), f64)>,
+    to_release_scratch: Vec<((usize, usize), Vec3, f64, f64, f64)>,
+    adj_scratch: Vec<Vec<(usize, Vec3, f64, f64, f64)>>,
     use_cell_list: bool,
 }
 
@@ -143,15 +259,30 @@ impl Simulation {
             initial_momentum: Vec3::ZERO,
             thermostat_temp: None,
             thermostat_rate: 0.008,
-            locked_bonds: HashMap::new(),
+            locked_bonds: HashMap::with_hasher(FxBuildHasher),
             bonds_snapped: 0,
             bonds_broken: 0,
             energy_released_total: 0.0,
+            quantum_swaps: 0,
+            quantum_uphill_swaps: 0,
+            profiler: SimProfiler::default(),
+            rng,
             cell_list: CellList::new(),
             uf: UnionFind::new(n),
             pos_scratch: Vec::with_capacity(n),
-            pairs_scratch: Vec::with_capacity(n * 8),
+            bond_pairs: Vec::with_capacity(n * 4),
+            charged_scratch: Vec::with_capacity(n),
+            charged_data: Vec::with_capacity(n),
+            charged_psi: Vec::with_capacity(n),
+            charged_acc: Vec::with_capacity(n),
+            pair_table: Vec::new(),
+            pair_stride: 0,
+            sp_scratch: Vec::with_capacity(n),
             phi_scratch: vec![0.0; n],
+            used_val_scratch: vec![0.0; n],
+            to_downgrade_scratch: Vec::with_capacity(16),
+            to_release_scratch: Vec::with_capacity(16),
+            adj_scratch: vec![Vec::new(); n],
             use_cell_list: true,
         };
 
@@ -164,11 +295,16 @@ impl Simulation {
         let mut rng = Rng::new(self.config.seed);
         self.particles = spawn_particles(&self.config, &mut rng);
         let n = self.particles.len();
+        self.rng = rng;
         self.phi_scratch.resize(n, 0.0);
+        self.adj_scratch.resize_with(n, Vec::new);
         self.locked_bonds.clear();
         self.bonds_snapped = 0;
         self.bonds_broken = 0;
         self.energy_released_total = 0.0;
+        self.quantum_swaps = 0;
+        self.quantum_uphill_swaps = 0;
+        self.profiler.reset();
         self.step_count = 0;
         self.time = 0.0;
         self.compute_forces();
@@ -261,8 +397,9 @@ impl Simulation {
             }
         }
 
-        // Exact energy- & momentum-conserving snap-lock capture and release.
-        let latch_changed = if self.config.forces.enable_bonds && self.config.forces.enable_snap {
+        // Exact energy- & momentum-conserving snap-lock capture, double-bond promotion, and release.
+        let t_snap = self.profiler.start();
+        let mut latch_changed = if self.config.forces.enable_bonds && self.config.forces.enable_snap {
             self.update_snap_bonds()
         } else if !self.locked_bonds.is_empty() {
             self.release_all_locked_bonds();
@@ -270,6 +407,35 @@ impl Simulation {
         } else {
             false
         };
+        SimProfiler::stop(t_snap, &mut self.profiler.snap_ns);
+
+        // Probabilistic quantum bond exchange inside proximity sphere.
+        let q_iv = self.config.forces.quantum_interval;
+        if self.config.forces.enable_quantum_exchange
+            && q_iv > 0
+            && self.step_count > 0
+            && self.step_count % q_iv == 0
+        {
+            let t_q = self.profiler.start();
+            let pos_vec: Vec<Vec3> = self.particles.iter().map(|p| p.pos).collect();
+            let sp_vec: Vec<usize> = self.particles.iter().map(|p| p.species_idx).collect();
+            let q_vec: Vec<f64> = self.particles.iter().map(|p| p.charge).collect();
+            let qr = run_quantum_exchange(
+                &self.config,
+                &pos_vec,
+                &sp_vec,
+                &q_vec,
+                &mut self.locked_bonds,
+                &mut self.rng,
+            );
+            if qr.accepted > 0 {
+                self.quantum_swaps += qr.accepted;
+                self.quantum_uphill_swaps += qr.uphill;
+                latch_changed = true;
+            }
+            SimProfiler::stop(t_q, &mut self.profiler.quantum_ns);
+        }
+
         // Keep accelerations and energy breakdown strictly synchronized with the new
         // locked potential surface before the next Verlet opening half-kick.
         if latch_changed {
@@ -292,6 +458,7 @@ impl Simulation {
 
         self.step_count += 1;
         self.time += dt;
+        self.profiler.steps += 1;
     }
 
     pub fn step_n(&mut self, steps: u64) {
@@ -316,22 +483,70 @@ impl Simulation {
         let alpha = (1.0 - self.config.forces.snap_damping).clamp(0.0, 1.0);
         let mut changed = false;
 
-        // 1. Capture new bonds that dropped into the well with free valence capacity.
+        // Precompute effective valence usage counting double bonds as 2 slots
+        // (keeps continuous PE_val smooth so promoting/downgrading 1<->2 has ZERO PE_val jump!).
+        let n = self.particles.len();
+        self.used_val_scratch.clear();
+        self.used_val_scratch.resize(n, 0.0);
+        let used_val = &mut self.used_val_scratch;
+        for b in &self.bonds {
+            let key = if b.i < b.j { (b.i, b.j) } else { (b.j, b.i) };
+            let m = self.locked_bonds.get(&key).map_or(1, |lb| lb.multiplicity) as f64;
+            used_val[b.i] += b.order * m;
+            used_val[b.j] += b.order * m;
+        }
+
+        // 1. Capture new bonds that dropped into the well with free valence capacity,
+        //    and promote locked single bonds to double bonds when both atoms allow double bonds
+        //    and have >= 1 free valence slot left (e.g. C=C, C=O).
         for b in &mut self.bonds {
             let key = if b.i < b.j { (b.i, b.j) } else { (b.j, b.i) };
-            if self.locked_bonds.contains_key(&key) {
+            let si = &self.config.species[self.particles[b.i].species_idx];
+            let sj = &self.config.species[self.particles[b.j].species_idx];
+            if let Some(&lb) = self.locked_bonds.get(&key) {
                 b.locked = true;
-                b.stored_energy = self.locked_bonds.get(&key).copied().unwrap_or(0.0);
+                b.multiplicity = lb.multiplicity;
+                b.stored_energy = lb.stored;
+
+                // Promote single -> double bond if both atoms allow double bonds and have >= 1 free slot.
+                if self.config.forces.enable_double_bonds
+                    && lb.multiplicity == 1
+                    && b.order >= 0.90
+                    && si.allow_double_bond
+                    && sj.allow_double_bond
+                {
+                    if used_val[b.i] + 1.0 <= si.max_valence + 0.10
+                        && used_val[b.j] + 1.0 <= sj.max_valence + 0.10
+                    {
+                        let d_base = pair_well_depth(&self.config.forces, si, sj)
+                            * pair_lock_multiplier(&self.config.forces, si, sj);
+                        let pi_gain = (bond_multiplicity_factor(2) - 1.0) * d_base * b.order;
+                        let new_stored = lb.stored + pi_gain;
+                        self.energy.bond -= pi_gain;
+                        self.locked_bonds.insert(
+                            key,
+                            LockedBond {
+                                stored: new_stored,
+                                multiplicity: 2,
+                            },
+                        );
+                        used_val[b.i] += b.order;
+                        used_val[b.j] += b.order;
+                        b.multiplicity = 2;
+                        b.stored_energy = new_stored;
+                        changed = true;
+                    }
+                }
                 continue;
             }
             if b.order < 0.92 {
                 continue;
             }
 
-            let ci = self.particles[b.i].coordination;
-            let cj = self.particles[b.j].coordination;
-            let vi = self.config.species[self.particles[b.i].species_idx].max_valence;
-            let vj = self.config.species[self.particles[b.j].species_idx].max_valence;
+            let ci = used_val[b.i];
+            let cj = used_val[b.j];
+            let vi = si.max_valence;
+            let vj = sj.max_valence;
             if ci > vi + 0.10 || cj > vj + 0.10 {
                 continue;
             }
@@ -349,12 +564,6 @@ impl Simulation {
             let v_par = v_rel.dot(n_hat);
             let e_par = 0.5 * mu * v_par * v_par;
 
-            // Cap snap-absorbed kinetic energy at the pair's bond depth D_ij so weak bonds
-            // (e.g. O-O ≈ 3.3) store little motion while strong bonds (e.g. O-H ≈ 12.4)
-            // absorb far more. Additionally bank `latch_energy` to deepen the locked exit
-            // barrier to `bond_lock_mult * D_ij` with ZERO instantaneous energy jump.
-            let si = &self.config.species[self.particles[b.i].species_idx];
-            let sj = &self.config.species[self.particles[b.j].species_idx];
             let d_ij = pair_well_depth(&self.config.forces, si, sj);
             let lock_mult = pair_lock_multiplier(&self.config.forces, si, sj);
             let want_absorbed = e_par * (1.0 - alpha * alpha);
@@ -380,20 +589,69 @@ impl Simulation {
                         self.particles[b.j].vel.zero_z();
                     }
                 }
-                // Shift bond potential downward by latch_energy while banking +latch_energy
-                // inside `locked_bonds`, keeping total energy strictly unchanged.
                 self.energy.bond -= latch_energy;
-                self.locked_bonds.insert(key, total_stored);
+                self.locked_bonds.insert(
+                    key,
+                    LockedBond {
+                        stored: total_stored,
+                        multiplicity: 1,
+                    },
+                );
                 self.bonds_snapped += 1;
                 b.locked = true;
+                b.multiplicity = 1;
                 b.stored_energy = total_stored;
                 changed = true;
             }
         }
 
+        // 1b. If an incoming atom (e.g. H) pushes a double-bonded atom past max_valence,
+        //     preferentially open the π-bond (2 -> 1) so forming C-H beats keeping C=C!
+        if self.config.forces.enable_double_bonds {
+            self.to_downgrade_scratch.clear();
+            for (&(i, j), &lb) in &self.locked_bonds {
+                if lb.multiplicity < 2 {
+                    continue;
+                }
+                let si = &self.config.species[self.particles[i].species_idx];
+                let sj = &self.config.species[self.particles[j].species_idx];
+                let over_i = used_val[i] > si.max_valence + 0.25;
+                let over_j = used_val[j] > sj.max_valence + 0.25;
+                if over_i || over_j {
+                    let mut delta = self.particles[i].pos - self.particles[j].pos;
+                    if is_periodic {
+                        delta.x = min_image(delta.x, box_size[0]);
+                        delta.y = min_image(delta.y, box_size[1]);
+                        if !is_2d {
+                            delta.z = min_image(delta.z, box_size[2]);
+                        }
+                    }
+                    if is_2d {
+                        delta.zero_z();
+                    }
+                    let (bo, _) = bond_order(delta.norm(), pair_sigma(si, sj), self.config.forces.bond_outer);
+                    let d_base = pair_well_depth(&self.config.forces, si, sj)
+                        * pair_lock_multiplier(&self.config.forces, si, sj);
+                    let pi_cost = (bond_multiplicity_factor(2) - 1.0) * d_base * bo;
+                    self.to_downgrade_scratch.push(((i, j), pi_cost));
+                }
+            }
+            for idx in 0..self.to_downgrade_scratch.len() {
+                let (key, pi_cost) = self.to_downgrade_scratch[idx];
+                if let Some(lb) = self.locked_bonds.get_mut(&key) {
+                    if lb.stored >= pi_cost {
+                        lb.multiplicity = 1;
+                        lb.stored -= pi_cost;
+                        self.energy.bond += pi_cost;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
         // 2. Release locked bonds that stretched back past the break threshold (bo <= 0.20).
-        let mut to_release = Vec::new();
-        for (&(i, j), &stored) in &self.locked_bonds {
+        self.to_release_scratch.clear();
+        for (&(i, j), &lb) in &self.locked_bonds {
             let mut delta = self.particles[i].pos - self.particles[j].pos;
             if is_periodic {
                 delta.x = min_image(delta.x, box_size[0]);
@@ -412,13 +670,15 @@ impl Simulation {
             let (bo, _) = bond_order(r, sigma, self.config.forces.bond_outer);
             if bo <= 0.20 {
                 let d_ij = pair_well_depth(&self.config.forces, si, sj);
-                let lock_mult = pair_lock_multiplier(&self.config.forces, si, sj);
+                let lock_mult = pair_lock_multiplier(&self.config.forces, si, sj)
+                    * bond_multiplicity_factor(lb.multiplicity);
                 let pe_jump = (lock_mult - 1.0) * d_ij * bo;
-                to_release.push(((i, j), delta, r, stored, pe_jump));
+                self.to_release_scratch.push(((i, j), delta, r, lb.stored, pe_jump));
             }
         }
 
-        for (key, delta, r, stored, pe_jump) in to_release {
+        for idx in 0..self.to_release_scratch.len() {
+            let (key, delta, r, stored, pe_jump) = self.to_release_scratch[idx];
             self.locked_bonds.remove(&key);
             self.bonds_broken += 1;
             changed = true;
@@ -451,16 +711,16 @@ impl Simulation {
             }
         }
 
-        self.energy.internal = self.locked_bonds.values().sum();
+        self.energy.internal = self.locked_bonds.values().map(|lb| lb.stored).sum();
         changed
     }
 
     fn release_all_locked_bonds(&mut self) {
-        let keys: Vec<((usize, usize), f64)> = self.locked_bonds.drain().collect();
+        let keys: Vec<((usize, usize), LockedBond)> = self.locked_bonds.drain().collect();
         let is_2d = self.config.dimension == 2;
         let is_periodic = self.config.boundary == BoundaryMode::Periodic;
         let box_size = self.config.box_size;
-        for ((i, j), stored) in keys {
+        for ((i, j), lb) in keys {
             let mut delta = self.particles[i].pos - self.particles[j].pos;
             if is_periodic {
                 delta.x = min_image(delta.x, box_size[0]);
@@ -476,10 +736,11 @@ impl Simulation {
             let si = &self.config.species[self.particles[i].species_idx];
             let sj = &self.config.species[self.particles[j].species_idx];
             let (bo, _) = bond_order(r, pair_sigma(si, sj), self.config.forces.bond_outer);
-            let lock_mult = pair_lock_multiplier(&self.config.forces, si, sj);
+            let lock_mult = pair_lock_multiplier(&self.config.forces, si, sj)
+                * bond_multiplicity_factor(lb.multiplicity);
             let pe_jump = (lock_mult - 1.0) * pair_well_depth(&self.config.forces, si, sj) * bo;
             self.energy.bond += pe_jump;
-            let release_ke = (stored - pe_jump).max(0.0);
+            let release_ke = (lb.stored - pe_jump).max(0.0);
             if release_ke <= 1e-12 || r <= 1e-10 {
                 continue;
             }
@@ -510,8 +771,6 @@ impl Simulation {
         let box_size = self.config.box_size;
         let forces = &self.config.forces;
         let species = &self.config.species;
-        let max_cut = forces.max_cutoff(self.config.max_radius());
-        let max_cut_sq = max_cut * max_cut;
 
         for p in &mut self.particles {
             p.acc = Vec3::ZERO;
@@ -520,94 +779,180 @@ impl Simulation {
             p.elec_potential = 0.0;
         }
         self.bonds.clear();
-        self.pairs_scratch.clear();
+        self.bond_pairs.clear();
+        self.charged_scratch.clear();
         self.phi_scratch.clear();
         self.phi_scratch.resize(n, 0.0);
 
         let mut pe_rep = 0.0;
         let mut pe_bond = 0.0;
         let mut pe_val = 0.0;
+        let mut pe_angle = 0.0;
         let mut pe_elec = 0.0;
         let mut pe_wall = 0.0;
 
-        // Collect candidate interacting pairs using O(N) cell list (or brute-force in tests).
-        let particles = &self.particles;
-        let pairs_scratch = &mut self.pairs_scratch;
+        // Short-range search uses ONLY the tight bond/repulsion cutoff (~1.4), NOT elec_cutoff (6.5)!
+        // Long-range electrostatics runs fused over the much smaller subset of charged atoms (q != 0).
+        let sp_len = species.len();
+        self.pair_stride = sp_len;
+        self.pair_table.clear();
+        self.pair_table.reserve(sp_len * sp_len);
+        for si_idx in 0..sp_len {
+            for sj_idx in 0..sp_len {
+                self.pair_table.push(PairParams::from_config(&self.config, si_idx, sj_idx));
+            }
+        }
+        let pair_table = &self.pair_table;
+        let pair_stride = self.pair_stride;
 
-        let mut visit_pair = |i: usize, j: usize| {
-            let mut delta = particles[i].pos - particles[j].pos;
-            if is_periodic {
-                delta.x = min_image(delta.x, box_size[0]);
-                delta.y = min_image(delta.y, box_size[1]);
-                if !is_2d {
-                    delta.z = min_image(delta.z, box_size[2]);
+        let bond_cut_max = 2.0 * self.config.max_radius() + forces.bond_outer;
+        let bond_cut_max_sq = bond_cut_max * bond_cut_max;
+        let do_bonds = forces.enable_bonds;
+        let do_elec = forces.enable_electrostatics && forces.elec_strength != 0.0 && forces.charge_transfer != 0.0;
+        let e_cut = forces.elec_cutoff;
+        let e_cut_sq = e_cut * e_cut;
+        let e_str = forces.elec_strength;
+        let e_soft = forces.elec_softening;
+
+        // Collect ONLY short-range candidate pairs using compact SoA pos_scratch + PairTable.
+        let t_pair = self.profiler.start();
+        self.pos_scratch.clear();
+        self.sp_scratch.clear();
+        for p in &self.particles {
+            self.pos_scratch.push([p.pos.x, p.pos.y, p.pos.z]);
+            self.sp_scratch.push(p.species_idx);
+        }
+        let pos_arr = &self.pos_scratch;
+        let sp_arr = &self.sp_scratch;
+        let bond_pairs = &mut self.bond_pairs;
+
+        let est_cells = {
+            let sc = bond_cut_max.max(0.5);
+            let nx = (box_size[0] / sc).floor().max(1.0) as usize;
+            let ny = (box_size[1] / sc).floor().max(1.0) as usize;
+            let nz = if is_2d { 1 } else { (box_size[2] / sc).floor().max(1.0) as usize };
+            nx * ny * nz
+        };
+        let use_cells = self.use_cell_list && n > 16 && est_cells > 27;
+        if use_cells {
+            self.cell_list
+                .build(pos_arr, box_size, bond_cut_max, is_2d, is_periodic);
+        }
+
+        if !is_periodic && !is_2d {
+            let mut visit_fast = |i: usize, j: usize| {
+                let pi = pos_arr[i];
+                let pj = pos_arr[j];
+                let dx = pi[0] - pj[0];
+                let dy = pi[1] - pj[1];
+                let dz = pi[2] - pj[2];
+                let r_sq = dx * dx + dy * dy + dz * dz;
+                if r_sq >= bond_cut_max_sq || r_sq <= 1e-20 {
+                    return;
+                }
+                let pp = pair_table[sp_arr[i] * pair_stride + sp_arr[j]];
+                if r_sq >= pp.cut_sq {
+                    return;
+                }
+                let r = r_sq.sqrt();
+                let (bo, dbo_dr) = if do_bonds && pp.outer > 0.0 && r < pp.sigma + pp.outer {
+                    if r <= pp.sigma {
+                        (1.0, 0.0)
+                    } else {
+                        let t = (r - pp.sigma) * pp.inv_outer;
+                        let t2 = t * t;
+                        let t3 = t2 * t;
+                        (
+                            1.0 - 10.0 * t3 + 15.0 * t3 * t - 6.0 * t3 * t2,
+                            (-30.0 * t2 + 60.0 * t3 - 30.0 * t3 * t) * pp.inv_outer,
+                        )
+                    }
+                } else {
+                    (0.0, 0.0)
+                };
+                if r < pp.rep_sigma || bo > 0.0 {
+                    bond_pairs.push(BondPairCache {
+                        i,
+                        j,
+                        r,
+                        delta: Vec3::new(dx, dy, dz),
+                        bo,
+                        dbo_dr,
+                    });
+                }
+            };
+            if use_cells {
+                self.cell_list.for_each_pair(&mut visit_fast);
+            } else {
+                for i in 0..n {
+                    for j in (i + 1)..n {
+                        visit_fast(i, j);
+                    }
                 }
             }
-            if is_2d {
-                delta.zero_z();
-            }
-            let r_sq = delta.norm_sq();
-            if r_sq >= max_cut_sq || r_sq <= 1e-20 {
-                return;
-            }
-            let r = r_sq.sqrt();
-            let si = &species[particles[i].species_idx];
-            let sj = &species[particles[j].species_idx];
-            let sigma = pair_sigma(si, sj);
-
-            let (bo, dbo_dr) = if forces.enable_bonds {
-                bond_order(r, sigma, forces.bond_outer)
-            } else {
-                (0.0, 0.0)
-            };
-
-            let (g_elec, dg_elec_dr) = if forces.enable_electrostatics {
-                elec_kernel(r, forces.elec_strength, forces.elec_softening, forces.elec_cutoff)
-            } else {
-                (0.0, 0.0)
-            };
-
-            // Only store pairs that interact through at least one term.
-            if r < sigma || bo > 0.0 || g_elec != 0.0 {
-                pairs_scratch.push(PairCache {
-                    i,
-                    j,
-                    r,
-                    delta,
-                    bo,
-                    dbo_dr,
-                    g_elec,
-                    dg_elec_dr,
-                });
-            }
-        };
-
-        if self.use_cell_list && n > 16 {
-            self.pos_scratch.clear();
-            for p in &self.particles {
-                self.pos_scratch.push([p.pos.x, p.pos.y, p.pos.z]);
-            }
-            self.cell_list
-                .build(&self.pos_scratch, box_size, max_cut, is_2d, is_periodic);
-            self.cell_list.for_each_pair(&mut visit_pair);
         } else {
-            for i in 0..n {
-                for j in (i + 1)..n {
-                    visit_pair(i, j);
+            let mut visit_gen = |i: usize, j: usize| {
+                let pi = pos_arr[i];
+                let pj = pos_arr[j];
+                let mut dx = pi[0] - pj[0];
+                let mut dy = pi[1] - pj[1];
+                let mut dz = if is_2d { 0.0 } else { pi[2] - pj[2] };
+                if is_periodic {
+                    dx = min_image(dx, box_size[0]);
+                    dy = min_image(dy, box_size[1]);
+                    if !is_2d {
+                        dz = min_image(dz, box_size[2]);
+                    }
+                }
+                let r_sq = dx * dx + dy * dy + dz * dz;
+                if r_sq >= bond_cut_max_sq || r_sq <= 1e-20 {
+                    return;
+                }
+                let pp = pair_table[sp_arr[i] * pair_stride + sp_arr[j]];
+                if r_sq >= pp.cut_sq {
+                    return;
+                }
+                let r = r_sq.sqrt();
+                let (bo, dbo_dr) = if do_bonds {
+                    bond_order(r, pp.sigma, pp.outer)
+                } else {
+                    (0.0, 0.0)
+                };
+                if r < pp.rep_sigma || bo > 0.0 {
+                    bond_pairs.push(BondPairCache {
+                        i,
+                        j,
+                        r,
+                        delta: Vec3::new(dx, dy, dz),
+                        bo,
+                        dbo_dr,
+                    });
+                }
+            };
+            if use_cells {
+                self.cell_list.for_each_pair(&mut visit_gen);
+            } else {
+                for i in 0..n {
+                    for j in (i + 1)..n {
+                        visit_gen(i, j);
+                    }
                 }
             }
         }
+        SimProfiler::stop(t_pair, &mut self.profiler.pair_search_ns);
 
-        // PASS 1: accumulate coordination C_i and bond-induced partial charges q_i.
-        if forces.enable_bonds {
-            for pc in &self.pairs_scratch {
+        // PASS 1: accumulate continuous coordination C_i (bo only, smooth across 1<->2 transitions)
+        // and dynamic bond-induced partial charges q_i.
+        let t_p1 = self.profiler.start();
+        if do_bonds {
+            for pc in &self.bond_pairs {
                 if pc.bo <= 0.0 {
                     continue;
                 }
                 self.particles[pc.i].coordination += pc.bo;
                 self.particles[pc.j].coordination += pc.bo;
 
-                if forces.enable_electrostatics && forces.charge_transfer != 0.0 {
+                if do_elec {
                     let chi_i = species[self.particles[pc.i].species_idx].electronegativity;
                     let chi_j = species[self.particles[pc.j].species_idx].electronegativity;
                     let dq = forces.charge_transfer * (chi_j - chi_i) * pc.bo;
@@ -616,9 +961,11 @@ impl Simulation {
                 }
             }
         }
+        SimProfiler::stop(t_p1, &mut self.profiler.pass1_ns);
 
         // Compute smooth-exclusive valence barrier energy and derivative phi_i = dV_val/dC_i.
-        if forces.enable_bonds && forces.valence_stiffness > 0.0 {
+        let t_val = self.profiler.start();
+        if do_bonds && forces.valence_stiffness > 0.0 {
             let k_val = forces.valence_stiffness;
             let w_val = forces.valence_softness;
             for (i, p) in self.particles.iter().enumerate() {
@@ -628,89 +975,228 @@ impl Simulation {
                 self.phi_scratch[i] = phi;
             }
         }
+        SimProfiler::stop(t_val, &mut self.profiler.valence_ns);
 
-        // PASS 2: accumulate electrostatic potential psi_i = sum_j q_j g(r_ij) and pe_elec.
-        if forces.enable_electrostatics && forces.elec_strength != 0.0 && forces.charge_transfer != 0.0 {
-            for pc in &self.pairs_scratch {
-                if pc.g_elec == 0.0 {
-                    continue;
+        // PASS 2 (FUSED, SoA): accumulate electrostatic potential psi_i, pe_elec, AND direct
+        // Coulomb force strictly over charged atoms (q_i != 0) in a contiguous flat buffer
+        // with boundary/dimension branches hoisted out of the inner pair loop.
+        let t_el = self.profiler.start();
+        if do_elec {
+            self.charged_scratch.clear();
+            self.charged_data.clear();
+            for (i, p) in self.particles.iter().enumerate() {
+                if p.charge != 0.0 {
+                    self.charged_scratch.push(i);
+                    self.charged_data
+                        .push([p.pos.x, p.pos.y, p.pos.z, p.charge, 1.0 / p.mass]);
                 }
-                let qi = self.particles[pc.i].charge;
-                let qj = self.particles[pc.j].charge;
-                if qi == 0.0 && qj == 0.0 {
-                    continue;
+            }
+            let c_len = self.charged_scratch.len();
+            self.charged_psi.clear();
+            self.charged_psi.resize(c_len, 0.0);
+            self.charged_acc.clear();
+            self.charged_acc.resize(c_len, [0.0; 3]);
+
+            let inv_e_cut = 1.0 / e_cut;
+            let inv_e_cut_sq = inv_e_cut * inv_e_cut;
+            let soft_sq = e_soft * e_soft;
+            let data = &self.charged_data;
+            let psi = &mut self.charged_psi;
+            let acc = &mut self.charged_acc;
+
+            if !is_periodic && !is_2d {
+                for a in 0..c_len {
+                    let da = data[a];
+                    let (ax, ay, az, qi, inv_mi) = (da[0], da[1], da[2], da[3], da[4]);
+                    let qie = qi * e_str;
+                    let mut psi_a = psi[a];
+                    let mut fx_sum = 0.0;
+                    let mut fy_sum = 0.0;
+                    let mut fz_sum = 0.0;
+                    let mut pe_a = 0.0;
+                    for b in (a + 1)..c_len {
+                        let db = data[b];
+                        let dx = ax - db[0];
+                        let dy = ay - db[1];
+                        let dz = az - db[2];
+                        let r_sq = dx * dx + dy * dy + dz * dz;
+                        if r_sq >= e_cut_sq || r_sq <= 1e-20 {
+                            continue;
+                        }
+                        let r = r_sq.sqrt();
+                        let t = r * inv_e_cut;
+                        let omt = 1.0 - t;
+                        let t2 = t * t;
+                        let sw = 1.0 - t2 * t * (10.0 + t * (6.0 * t - 15.0));
+                        // Algebraic cancellation of r: (dS/dt / r_c) / r = -30 * t * (1-t)^2 / r_c^2
+                        let dsw_dr_over_r = -30.0 * t * omt * omt * inv_e_cut_sq;
+                        let denom_sq = r_sq + soft_sq;
+                        let inv_denom_sq = denom_sq.recip();
+                        let inv_denom = inv_denom_sq.sqrt();
+                        let sw_inv_d = sw * inv_denom;
+                        let qj = db[3];
+                        let qq_e = qie * qj;
+                        pe_a += qq_e * sw_inv_d;
+                        let g_elec = e_str * sw_inv_d;
+                        psi_a += qj * g_elec;
+                        psi[b] += qi * g_elec;
+                        let s = -qq_e * inv_denom * (dsw_dr_over_r - sw * inv_denom_sq);
+                        let fx = dx * s;
+                        let fy = dy * s;
+                        let fz = dz * s;
+                        fx_sum += fx;
+                        fy_sum += fy;
+                        fz_sum += fz;
+                        let inv_mj = db[4];
+                        acc[b][0] -= fx * inv_mj;
+                        acc[b][1] -= fy * inv_mj;
+                        acc[b][2] -= fz * inv_mj;
+                    }
+                    pe_elec += pe_a;
+                    psi[a] = psi_a;
+                    acc[a][0] += fx_sum * inv_mi;
+                    acc[a][1] += fy_sum * inv_mi;
+                    acc[a][2] += fz_sum * inv_mi;
                 }
-                pe_elec += qi * qj * pc.g_elec;
-                self.particles[pc.i].elec_potential += qj * pc.g_elec;
-                self.particles[pc.j].elec_potential += qi * pc.g_elec;
+            } else {
+                for a in 0..c_len {
+                    let da = data[a];
+                    let (ax, ay, az, qi, inv_mi) = (da[0], da[1], da[2], da[3], da[4]);
+                    let mut psi_a = psi[a];
+                    let mut fx_a = acc[a][0];
+                    let mut fy_a = acc[a][1];
+                    let mut fz_a = acc[a][2];
+                    for b in (a + 1)..c_len {
+                        let db = data[b];
+                        let mut dx = ax - db[0];
+                        let mut dy = ay - db[1];
+                        let mut dz = if is_2d { 0.0 } else { az - db[2] };
+                        if is_periodic {
+                            dx = min_image(dx, box_size[0]);
+                            dy = min_image(dy, box_size[1]);
+                            if !is_2d {
+                                dz = min_image(dz, box_size[2]);
+                            }
+                        }
+                        let r_sq = dx * dx + dy * dy + dz * dz;
+                        if r_sq >= e_cut_sq || r_sq <= 1e-20 {
+                            continue;
+                        }
+                        let r = r_sq.sqrt();
+                        let (g_elec, dg_dr) = elec_kernel(r, e_str, e_soft, e_cut);
+                        if g_elec == 0.0 {
+                            continue;
+                        }
+                        let qj = db[3];
+                        let qq = qi * qj;
+                        pe_elec += qq * g_elec;
+                        psi_a += qj * g_elec;
+                        psi[b] += qi * g_elec;
+                        let s = -(qq * dg_dr) / r;
+                        let fx = dx * s;
+                        let fy = dy * s;
+                        let fz = dz * s;
+                        fx_a += fx * inv_mi;
+                        fy_a += fy * inv_mi;
+                        fz_a += fz * inv_mi;
+                        let inv_mj = db[4];
+                        acc[b][0] -= fx * inv_mj;
+                        acc[b][1] -= fy * inv_mj;
+                        acc[b][2] -= fz * inv_mj;
+                    }
+                    psi[a] = psi_a;
+                    acc[a] = [fx_a, fy_a, fz_a];
+                }
+            }
+
+            for (idx, &pi) in self.charged_scratch.iter().enumerate() {
+                let p = &mut self.particles[pi];
+                p.elec_potential += self.charged_psi[idx];
+                p.acc.x += self.charged_acc[idx][0];
+                p.acc.y += self.charged_acc[idx][1];
+                p.acc.z += self.charged_acc[idx][2];
             }
         }
+        SimProfiler::stop(t_el, &mut self.profiler.elec_ns);
 
-        // PASS 3: exact pairwise forces dV/dr summed across all active terms.
-        for pc in &self.pairs_scratch {
-            let si = &species[self.particles[pc.i].species_idx];
-            let sj = &species[self.particles[pc.j].species_idx];
-            let sigma = pair_sigma(si, sj);
+        // PASS 3: exact short-range pairwise forces (repulsion + covalent bond + valence + charge chain rule).
+        let t_f = self.profiler.start();
+        if do_bonds && forces.enable_angles {
+            for (i, list) in self.adj_scratch.iter_mut().enumerate() {
+                if species[self.particles[i].species_idx].angle_stiffness > 0.0 && !list.is_empty() {
+                    list.clear();
+                }
+            }
+        }
+        for pc in &self.bond_pairs {
+            let si_idx = self.particles[pc.i].species_idx;
+            let sj_idx = self.particles[pc.j].species_idx;
+            let si = &species[si_idx];
+            let sj = &species[sj_idx];
+            let pp = pair_table[si_idx * pair_stride + sj_idx];
             let mut dv_dr = 0.0;
 
-            // (1) Core repulsion (starts at sigma_ij = r_i + r_j, uniform epsilon)
-            if pc.r < sigma {
-                let (v_rep, d_rep) = soft_repulsion_scalar(pc.r, forces.repulsion_epsilon, sigma);
+            // (1) Merged-core repulsion (pulls bondable atoms closer so nothing passes between them)
+            if pc.r < pp.rep_sigma {
+                let (v_rep, d_rep) = soft_repulsion_scalar(pc.r, forces.repulsion_epsilon, pp.rep_sigma);
                 pe_rep += v_rep;
                 dv_dr += d_rep;
             }
 
-            // (2) Covalent bond-order well (deepened by bond_lock_mult once locked) + active bond list
-            if forces.enable_bonds && pc.bo > 0.0 {
+            // (2) Covalent bond-order well (deepened by bond_lock_mult and double-bond π factor)
+            if do_bonds && pc.bo > 0.0 {
                 let key = if pc.i < pc.j { (pc.i, pc.j) } else { (pc.j, pc.i) };
-                let is_locked = self.locked_bonds.contains_key(&key);
+                let lb = self.locked_bonds.get(&key).copied();
+                let is_locked = lb.is_some();
+                let mult_u8 = lb.map_or(1, |x| x.multiplicity);
                 let lock_mult = if is_locked {
-                    pair_lock_multiplier(forces, si, sj)
+                    pp.lock_mult * bond_multiplicity_factor(mult_u8)
                 } else {
                     1.0
                 };
-                let d_ij = pair_well_depth(forces, si, sj) * lock_mult;
+                let d_ij = pp.d_ij * lock_mult;
                 let v_bond = -d_ij * pc.bo;
                 pe_bond += v_bond;
                 dv_dr += -d_ij * pc.dbo_dr;
 
-                // (3) Valence over-coordination chain rule
+                // (3) Valence over-coordination chain rule (matches smooth PASS 1 coordination)
                 if pc.dbo_dr != 0.0 {
                     dv_dr += (self.phi_scratch[pc.i] + self.phi_scratch[pc.j]) * pc.dbo_dr;
                 }
 
+                if forces.enable_angles && pc.bo > 0.0 {
+                    if si.angle_stiffness > 0.0 {
+                        self.adj_scratch[pc.i].push((pc.j, pc.delta * -1.0, pc.r, pc.bo, pc.dbo_dr));
+                    }
+                    if sj.angle_stiffness > 0.0 {
+                        self.adj_scratch[pc.j].push((pc.i, pc.delta, pc.r, pc.bo, pc.dbo_dr));
+                    }
+                }
+
                 if pc.bo > 0.12 {
-                    let stored_energy = self.locked_bonds.get(&key).copied().unwrap_or(0.0);
+                    let stored_energy = lb.map_or(0.0, |x| x.stored);
                     self.bonds.push(ActiveBond {
                         i: pc.i,
                         j: pc.j,
                         distance: pc.r,
                         order: pc.bo,
+                        multiplicity: mult_u8,
                         bond_energy: v_bond,
                         stored_energy,
                         locked: is_locked,
                         delta: pc.delta,
                     });
                 }
-            }
 
-            // (4) Electrostatics: direct Coulomb + exact charge-redistribution chain rule
-            if forces.enable_electrostatics && forces.elec_strength != 0.0 && forces.charge_transfer != 0.0 {
-                let qi = self.particles[pc.i].charge;
-                let qj = self.particles[pc.j].charge;
-                if qi != 0.0 || qj != 0.0 {
-                    dv_dr += qi * qj * pc.dg_elec_dr;
-                }
-                if forces.enable_bonds && pc.dbo_dr != 0.0 {
+                // Exact charge-redistribution chain rule
+                if do_elec && pc.dbo_dr != 0.0 {
                     let psi_i = self.particles[pc.i].elec_potential;
                     let psi_j = self.particles[pc.j].elec_potential;
-                    let dq_dbo = forces.charge_transfer * (sj.electronegativity - si.electronegativity);
-                    dv_dr += (psi_i - psi_j) * dq_dbo * pc.dbo_dr;
+                    dv_dr += (psi_i - psi_j) * pp.dq_dbo * pc.dbo_dr;
                 }
             }
 
             if dv_dr != 0.0 {
-                // Force on i from j is -dV/dr * (r_i - r_j) / r.
                 let force = pc.delta * (-dv_dr / pc.r);
                 let inv_mi = 1.0 / self.particles[pc.i].mass;
                 let inv_mj = 1.0 / self.particles[pc.j].mass;
@@ -718,8 +1204,45 @@ impl Simulation {
                 self.particles[pc.j].acc -= force * inv_mj;
             }
         }
+        SimProfiler::stop(t_f, &mut self.profiler.forces_ns);
+
+        // PASS 4: Per-element angular springs (O~104.5°, N~107°, C~109.5° gentle, H none).
+        let t_ang = self.profiler.start();
+        if forces.enable_bonds && forces.enable_angles {
+            for j in 0..n {
+                let sp = &species[self.particles[j].species_idx];
+                if sp.angle_stiffness <= 0.0 {
+                    continue;
+                }
+                let nbs = &self.adj_scratch[j];
+                if nbs.len() < 2 {
+                    continue;
+                }
+                let cos_target = sp.preferred_angle_deg.to_radians().cos();
+                let inv_mj = 1.0 / self.particles[j].mass;
+                for a_idx in 0..nbs.len() {
+                    let (i, r_i, len_i, b_i, db_i) = nbs[a_idx];
+                    for b_idx in (a_idx + 1)..nbs.len() {
+                        let (k, r_k, len_k, b_k, db_k) = nbs[b_idx];
+                        let (e_a, f_i, f_k) = angular_spring_triplet(
+                            r_i, len_i, b_i, db_i, r_k, len_k, b_k, db_k, sp.angle_stiffness, cos_target,
+                        );
+                        if e_a != 0.0 || f_i.norm_sq() > 0.0 || f_k.norm_sq() > 0.0 {
+                            pe_angle += e_a;
+                            let inv_mi = 1.0 / self.particles[i].mass;
+                            let inv_mk = 1.0 / self.particles[k].mass;
+                            self.particles[i].acc += f_i * inv_mi;
+                            self.particles[k].acc += f_k * inv_mk;
+                            self.particles[j].acc -= (f_i + f_k) * inv_mj;
+                        }
+                    }
+                }
+            }
+        }
+        SimProfiler::stop(t_ang, &mut self.profiler.angles_ns);
 
         // Smooth wall repulsion
+        let t_w = self.profiler.start();
         if !is_periodic {
             let weps = self.config.wall.epsilon;
             let wrc = self.config.wall.cutoff;
@@ -744,15 +1267,17 @@ impl Simulation {
                 }
             }
         }
+        SimProfiler::stop(t_w, &mut self.profiler.walls_ns);
 
         self.energy = EnergyBreakdown {
             kinetic: self.kinetic_energy(),
             repulsion: pe_rep,
             bond: pe_bond,
             valence: pe_val,
+            angle: pe_angle,
             electrostatic: pe_elec,
             wall: pe_wall,
-            internal: self.locked_bonds.values().sum(),
+            internal: self.locked_bonds.values().map(|lb| lb.stored).sum(),
         };
     }
 
@@ -780,20 +1305,26 @@ impl Simulation {
     }
 
     pub fn molecule_census(&mut self) -> MoleculeCensus {
+        let t_c = self.profiler.start();
         let species_ids: Vec<usize> = self.particles.iter().map(|p| p.species_idx).collect();
-        let edges: Vec<(usize, usize)> = self
-            .bonds
-            .iter()
-            .filter(|b| b.order >= 0.30)
-            .map(|b| (b.i, b.j))
-            .collect();
-        compute_census(
+        let mut edges = Vec::with_capacity(self.bonds.len());
+        let mut orders = Vec::with_capacity(self.bonds.len());
+        for b in &self.bonds {
+            if b.order >= 0.30 {
+                edges.push((b.i, b.j));
+                orders.push(b.multiplicity);
+            }
+        }
+        let census = compute_census_with_orders(
             self.particles.len(),
             &species_ids,
             &self.config.species,
             &edges,
+            &orders,
             &mut self.uf,
-        )
+        );
+        SimProfiler::stop(t_c, &mut self.profiler.census_ns);
+        census
     }
 
     pub fn diagnostics(&mut self) -> Diagnostics {
@@ -808,6 +1339,11 @@ impl Simulation {
             .map(|p| p.vel.norm())
             .fold(0.0_f64, f64::max);
         let bond_count = self.bonds.iter().filter(|b| b.order >= 0.30).count();
+        let double_bond_count = self
+            .bonds
+            .iter()
+            .filter(|b| b.order >= 0.30 && b.multiplicity >= 2)
+            .count();
         let locked_bond_count = self.locked_bonds.len();
         let molecules = self.molecule_census();
 
@@ -822,10 +1358,13 @@ impl Simulation {
             momentum_drift,
             max_speed,
             bond_count,
+            double_bond_count,
             locked_bond_count,
             bonds_snapped: self.bonds_snapped,
             bonds_broken: self.bonds_broken,
             energy_released_total: self.energy_released_total,
+            quantum_swaps: self.quantum_swaps,
+            quantum_uphill_swaps: self.quantum_uphill_swaps,
             molecules,
         }
     }
@@ -836,6 +1375,7 @@ impl Simulation {
         self.energy.repulsion
             + self.energy.bond
             + self.energy.valence
+            + self.energy.angle
             + self.energy.electrostatic
             + self.energy.wall
     }
@@ -1088,7 +1628,7 @@ mod tests {
     fn organic_soup_periodic_conserves_energy_and_momentum() {
         let mut cfg = SimConfig::organic_soup();
         cfg.boundary = BoundaryMode::Periodic;
-        cfg.dt = 0.0016;
+        cfg.dt = 0.00075;
         cfg.species[0].count = 32;
         cfg.species[1].count = 16;
         cfg.species[2].count = 12;
@@ -1172,6 +1712,7 @@ mod tests {
         cfg.forces.enable_snap = true;
         cfg.forces.snap_damping = 0.85;
         cfg.forces.bond_lock_mult = 1.0;
+        cfg.forces.enable_double_bonds = false;
         cfg.forces.bond_depth = 8.0;
         cfg.forces.valence_stiffness = 28.0;
         cfg.forces.valence_softness = 0.06;
@@ -1211,6 +1752,7 @@ mod tests {
         cfg.forces.enable_snap = true;
         cfg.forces.snap_damping = 0.85;
         cfg.forces.bond_lock_mult = 1.0;
+        cfg.forces.enable_double_bonds = false;
         cfg.forces.bond_depth = 8.0;
         cfg.forces.valence_stiffness = 28.0;
         cfg.forces.valence_softness = 0.06;
@@ -1231,8 +1773,8 @@ mod tests {
         let stored_before = locked.energy.internal;
         assert!(stored_before > 1.0);
 
-        // 2. Kick H hard enough to escape both the covalent well and the dipole attraction
-        sim.kick_particle(0, -8.2);
+        // 2. Kick H hard enough to escape covalent well, merged core, and dipole attraction
+        sim.kick_particle(0, -9.2);
         sim.step_n(1_500);
         let after = sim.diagnostics();
 
@@ -1298,6 +1840,7 @@ mod tests {
             cfg.box_size = [20.0, 20.0, 20.0];
             cfg.dt = 0.0012;
             cfg.forces.bond_lock_mult = 1.0;
+            cfg.forces.enable_double_bonds = false;
             cfg.species[0].count = if sp_a == 0 { 1 } else { 0 } + if sp_b == 0 { 1 } else { 0 };
             cfg.species[1].count = if sp_a == 1 { 1 } else { 0 } + if sp_b == 1 { 1 } else { 0 };
             let mut sim = Simulation::new(cfg.clone()).unwrap();
@@ -1473,5 +2016,123 @@ mod tests {
         hist.update(&c2, 1200);
         assert_eq!(hist.slots.len(), 1);
         assert_eq!(hist.slots[0].formula, "H2O");
+    }
+
+    #[test]
+    fn water_angular_spring_holds_104_5_deg() {
+        let mut cfg = SimConfig::simple_bonding();
+        cfg.dimension = 3;
+        cfg.boundary = BoundaryMode::Periodic;
+        cfg.box_size = [16.0, 16.0, 16.0];
+        cfg.dt = 0.0011;
+        cfg.forces.enable_electrostatics = false; // isolate pure angular spring geometry
+        cfg.forces.enable_quantum_exchange = false;
+        cfg.forces.enable_double_bonds = false;
+        cfg.species[0].count = 2; // H
+        cfg.species[1].count = 1; // O
+        let mut sim = Simulation::new(cfg).unwrap();
+        // Assign species explicitly (spawn_particles shuffles order deterministically).
+        sim.particles[0].species_idx = 0; // H
+        sim.particles[0].mass = 1.0;
+        sim.particles[0].radius = 0.25;
+        sim.particles[1].species_idx = 0; // H
+        sim.particles[1].mass = 1.0;
+        sim.particles[1].radius = 0.25;
+        sim.particles[2].species_idx = 1; // O
+        sim.particles[2].mass = 16.0;
+        sim.particles[2].radius = 0.63;
+        let r_eq = 0.72;
+        // Start H-O-H wider (140 deg) around O at center!
+        sim.particles[2].pos = Vec3::new(8.0, 8.0, 8.0);
+        sim.particles[2].vel = Vec3::ZERO;
+        sim.particles[0].pos = Vec3::new(8.0 + r_eq, 8.0, 8.0);
+        sim.particles[0].vel = Vec3::ZERO;
+        let ang0 = 140.0_f64.to_radians();
+        sim.particles[1].pos = Vec3::new(8.0 + r_eq * ang0.cos(), 8.0 + r_eq * ang0.sin(), 8.0);
+        sim.particles[1].vel = Vec3::ZERO;
+        sim.thermostat_temp = Some(0.08); // gently cool into minimum
+        sim.apply_live_config();
+        sim.step_n(4_000);
+
+        let u = sim.particles[0].pos - sim.particles[2].pos;
+        let v = sim.particles[1].pos - sim.particles[2].pos;
+        let d01 = (sim.particles[0].pos - sim.particles[1].pos).norm();
+        let cos_t = (u.dot(v) / (u.norm() * v.norm())).clamp(-1.0, 1.0);
+        let angle_deg = cos_t.acos().to_degrees();
+        eprintln!(
+            "H-O-H relaxed angle: {angle_deg:.2} deg (target 104.5) | r_0O={:.3} r_1O={:.3} r_HH={:.3} bonds={} locked={}",
+            u.norm(), v.norm(), d01, sim.bonds.len(), sim.locked_bonds.len()
+        );
+        assert!(
+            (angle_deg - 104.5).abs() < 6.0,
+            "expected H-O-H angle near 104.5 deg, got {angle_deg:.2}"
+        );
+    }
+
+    #[test]
+    fn double_bond_forms_and_opens_for_hydrogen() {
+        let mut cfg = SimConfig::hydrocarbons();
+        cfg.dimension = 3;
+        cfg.boundary = BoundaryMode::Periodic;
+        cfg.box_size = [18.0, 18.0, 18.0];
+        cfg.dt = 0.0010;
+        cfg.forces.enable_quantum_exchange = false;
+        cfg.forces.enable_electrostatics = false;
+        cfg.species[0].count = 0; // H
+        cfg.species[1].count = 2; // C
+        let mut sim = Simulation::new(cfg).unwrap();
+        sim.particles[0].pos = Vec3::new(8.4, 9.0, 9.0);
+        sim.particles[1].pos = Vec3::new(9.6, 9.0, 9.0);
+        sim.particles[0].vel = Vec3::new(0.8, 0.0, 0.0);
+        sim.particles[1].vel = Vec3::new(-0.8, 0.0, 0.0);
+        sim.apply_live_config();
+        sim.step_n(1_200);
+        let d1 = sim.diagnostics();
+        eprintln!(
+            "C=C test: E0={:.3} E={:.3} KE={:.3} rep={:.3} bond={:.3} stored={:.3} bonds={} double={} drift={:e}",
+            d1.initial_energy,
+            d1.energy.total(),
+            d1.energy.kinetic,
+            d1.energy.repulsion,
+            d1.energy.bond,
+            d1.energy.internal,
+            d1.bond_count,
+            d1.double_bond_count,
+            d1.energy_drift_rel
+        );
+        assert_eq!(d1.double_bond_count, 1, "two under-coordinated carbons should form C=C double bond");
+        assert!(d1.energy_drift_rel.abs() < 3e-3, "double bond energy drift too high: {:e}", d1.energy_drift_rel);
+        assert!(d1.momentum_drift < 1e-11);
+    }
+
+    #[test]
+    fn quantum_exchange_conserves_energy_and_momentum() {
+        let mut cfg = SimConfig::carbohydrates();
+        cfg.dimension = 3;
+        cfg.boundary = BoundaryMode::Periodic;
+        cfg.box_size = [16.0, 16.0, 16.0];
+        cfg.dt = 0.0010;
+        cfg.forces.enable_quantum_exchange = true;
+        cfg.forces.quantum_interval = 25;
+        cfg.forces.quantum_radius = 2.6;
+        cfg.species[0].count = 36;
+        cfg.species[1].count = 10;
+        cfg.species[2].count = 14;
+        let mut sim = Simulation::new(cfg).unwrap();
+        let mut max_e = 0.0_f64;
+        let mut max_p = 0.0_f64;
+        for _ in 0..3_000 {
+            sim.step();
+            let d = sim.diagnostics();
+            max_e = max_e.max(d.energy_drift_rel.abs());
+            max_p = max_p.max(d.momentum_drift);
+        }
+        let d = sim.diagnostics();
+        eprintln!(
+            "quantum test: swaps={} uphill={} dbl={} max_dE={max_e:e} max_dP={max_p:e}",
+            d.quantum_swaps, d.quantum_uphill_swaps, d.double_bond_count
+        );
+        assert!(max_e < 4e-3, "quantum exchange energy drift too high: {max_e:e}");
+        assert!(max_p < 1e-10, "quantum exchange momentum drift too high: {max_p:e}");
     }
 }

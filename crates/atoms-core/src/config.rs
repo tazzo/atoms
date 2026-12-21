@@ -20,6 +20,15 @@ pub struct SpeciesConfig {
     pub radius: f64,
     pub max_valence: f64,
     pub electronegativity: f64,
+    /// Preferred bond angle in degrees (e.g. O=104.5° tetrahedral water, N=107°, C=109.5°, H=0).
+    #[serde(default)]
+    pub preferred_angle_deg: f64,
+    /// Angular spring stiffness k_theta (0 = isotropic; O strong, N medium, C gentler/flexible).
+    #[serde(default)]
+    pub angle_stiffness: f64,
+    /// Whether this species can participate in double bonds (e.g. C=C, C=O).
+    #[serde(default)]
+    pub allow_double_bond: bool,
     pub color: [f32; 3],
     pub count: usize,
 }
@@ -84,6 +93,28 @@ pub struct ForceConfig {
     pub elec_softening: f64,
     /// Smooth cutoff radius for medium-range electrostatics.
     pub elec_cutoff: f64,
+    /// Enable per-element angular bond-direction springs (O~104.5°, N~107°, C~109.5° gentle).
+    #[serde(default = "default_enable_angles")]
+    pub enable_angles: bool,
+    /// Enable carbon/oxygen double bonds (order 2, counts as 2 valence slots; +0.62× D_ij pi bond).
+    #[serde(default = "default_enable_double_bonds")]
+    pub enable_double_bonds: bool,
+    /// Merged-core repulsion factor for bondable pairs (e.g. 0.78 pulls bonded cores closer
+    /// so nothing passes between them).
+    #[serde(default = "default_bond_core_shrink")]
+    pub bond_core_shrink: f64,
+    /// Enable probabilistic 4-body quantum bond exchange inside proximity sphere.
+    #[serde(default = "default_enable_quantum")]
+    pub enable_quantum_exchange: bool,
+    /// Quantum action sphere radius around bond midpoints.
+    #[serde(default = "default_quantum_radius")]
+    pub quantum_radius: f64,
+    /// Inverse temperature beta for Metropolis uphill tunneling probability `exp(-beta * dE)`.
+    #[serde(default = "default_quantum_beta")]
+    pub quantum_beta: f64,
+    /// Evaluate quantum bond exchanges every `quantum_interval` steps.
+    #[serde(default = "default_quantum_interval")]
+    pub quantum_interval: u64,
 }
 
 fn default_polarity_boost() -> f64 {
@@ -110,6 +141,34 @@ fn default_bond_lock_mult() -> f64 {
     2.0
 }
 
+fn default_enable_angles() -> bool {
+    true
+}
+
+fn default_enable_double_bonds() -> bool {
+    true
+}
+
+fn default_bond_core_shrink() -> f64 {
+    0.78
+}
+
+fn default_enable_quantum() -> bool {
+    true
+}
+
+fn default_quantum_radius() -> f64 {
+    2.15
+}
+
+fn default_quantum_beta() -> f64 {
+    0.9
+}
+
+fn default_quantum_interval() -> u64 {
+    60
+}
+
 impl Default for ForceConfig {
     fn default() -> Self {
         Self {
@@ -129,6 +188,13 @@ impl Default for ForceConfig {
             charge_transfer: 0.80,
             elec_softening: 0.65,
             elec_cutoff: 6.5,
+            enable_angles: default_enable_angles(),
+            enable_double_bonds: default_enable_double_bonds(),
+            bond_core_shrink: default_bond_core_shrink(),
+            enable_quantum_exchange: default_enable_quantum(),
+            quantum_radius: default_quantum_radius(),
+            quantum_beta: default_quantum_beta(),
+            quantum_interval: default_quantum_interval(),
         }
     }
 }
@@ -196,6 +262,9 @@ impl SimConfig {
                     radius: crate::force::radius_from_mass(1.0),
                     max_valence: 1.0,
                     electronegativity: 0.20,
+                    preferred_angle_deg: 0.0,
+                    angle_stiffness: 0.0,
+                    allow_double_bond: false,
                     color: [0.94, 0.96, 0.98],
                     count: 120,
                 },
@@ -206,6 +275,9 @@ impl SimConfig {
                     radius: crate::force::radius_from_mass(12.0),
                     max_valence: 4.0,
                     electronegativity: 0.50,
+                    preferred_angle_deg: 109.5,
+                    angle_stiffness: 2.0,
+                    allow_double_bond: true,
                     color: [0.16, 0.82, 0.48],
                     count: 25,
                 },
@@ -216,6 +288,9 @@ impl SimConfig {
                     radius: crate::force::radius_from_mass(16.0),
                     max_valence: 2.0,
                     electronegativity: 0.85,
+                    preferred_angle_deg: 104.5,
+                    angle_stiffness: 12.0,
+                    allow_double_bond: true,
                     color: [0.98, 0.22, 0.26],
                     count: 35,
                 },
@@ -245,6 +320,9 @@ impl SimConfig {
                 radius: crate::force::radius_from_mass(1.0),
                 max_valence: 0.0,
                 electronegativity: 0.5,
+                preferred_angle_deg: 0.0,
+                angle_stiffness: 0.0,
+                allow_double_bond: false,
                 color: [0.42, 0.72, 0.96],
                 count: 100,
             }],
@@ -273,6 +351,9 @@ impl SimConfig {
                     radius: crate::force::radius_from_mass(1.0),
                     max_valence: 1.0,
                     electronegativity: 0.20,
+                    preferred_angle_deg: 0.0,
+                    angle_stiffness: 0.0,
+                    allow_double_bond: false,
                     color: [0.94, 0.96, 0.98],
                     count: 100,
                 },
@@ -283,6 +364,9 @@ impl SimConfig {
                     radius: crate::force::radius_from_mass(16.0),
                     max_valence: 2.0,
                     electronegativity: 0.85,
+                    preferred_angle_deg: 104.5,
+                    angle_stiffness: 12.0,
+                    allow_double_bond: true,
                     color: [0.98, 0.22, 0.26],
                     count: 50,
                 },
@@ -312,6 +396,9 @@ impl SimConfig {
                     radius: crate::force::radius_from_mass(1.0),
                     max_valence: 1.0,
                     electronegativity: 0.20,
+                    preferred_angle_deg: 0.0,
+                    angle_stiffness: 0.0,
+                    allow_double_bond: false,
                     color: [0.94, 0.96, 0.98],
                     count: 84,
                 },
@@ -322,6 +409,9 @@ impl SimConfig {
                     radius: crate::force::radius_from_mass(16.0),
                     max_valence: 2.0,
                     electronegativity: 0.85,
+                    preferred_angle_deg: 104.5,
+                    angle_stiffness: 12.0,
+                    allow_double_bond: true,
                     color: [0.98, 0.22, 0.26],
                     count: 36,
                 },
@@ -332,6 +422,9 @@ impl SimConfig {
                     radius: crate::force::radius_from_mass(14.0),
                     max_valence: 3.0,
                     electronegativity: 0.72,
+                    preferred_angle_deg: 107.0,
+                    angle_stiffness: 6.5,
+                    allow_double_bond: true,
                     color: [0.24, 0.56, 1.00],
                     count: 30,
                 },
@@ -342,6 +435,9 @@ impl SimConfig {
                     radius: crate::force::radius_from_mass(12.0),
                     max_valence: 4.0,
                     electronegativity: 0.50,
+                    preferred_angle_deg: 109.5,
+                    angle_stiffness: 2.0,
+                    allow_double_bond: true,
                     color: [0.16, 0.82, 0.48],
                     count: 30,
                 },
@@ -371,6 +467,9 @@ impl SimConfig {
                     radius: crate::force::radius_from_mass(1.0),
                     max_valence: 1.0,
                     electronegativity: 0.20,
+                    preferred_angle_deg: 0.0,
+                    angle_stiffness: 0.0,
+                    allow_double_bond: false,
                     color: [0.94, 0.96, 0.98],
                     count: 100,
                 },
@@ -381,6 +480,9 @@ impl SimConfig {
                     radius: crate::force::radius_from_mass(12.0),
                     max_valence: 4.0,
                     electronegativity: 0.50,
+                    preferred_angle_deg: 109.5,
+                    angle_stiffness: 2.0,
+                    allow_double_bond: true,
                     color: [0.16, 0.82, 0.48],
                     count: 34,
                 },
@@ -513,6 +615,25 @@ impl SimConfig {
             }
             "elec_softening" | "forces.elec_softening" => self.forces.elec_softening = parse_f64()?,
             "elec_cutoff" | "forces.elec_cutoff" => self.forces.elec_cutoff = parse_f64()?,
+            "enable_angles" | "forces.enable_angles" => self.forces.enable_angles = parse_bool()?,
+            "enable_double_bonds" | "forces.enable_double_bonds" => {
+                self.forces.enable_double_bonds = parse_bool()?
+            }
+            "bond_core_shrink" | "forces.bond_core_shrink" => {
+                self.forces.bond_core_shrink = parse_f64()?
+            }
+            "enable_quantum_exchange" | "forces.enable_quantum_exchange" => {
+                self.forces.enable_quantum_exchange = parse_bool()?
+            }
+            "quantum_radius" | "forces.quantum_radius" => {
+                self.forces.quantum_radius = parse_f64()?
+            }
+            "quantum_beta" | "forces.quantum_beta" => self.forces.quantum_beta = parse_f64()?,
+            "quantum_interval" | "forces.quantum_interval" => {
+                self.forces.quantum_interval = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid u64 for '{key}': '{val}'"))?
+            }
             _ => return Err(format!("unknown config key '{key}' (run with --list-keys)")),
         }
         Ok(())
@@ -541,6 +662,9 @@ impl SimConfig {
                     max_valence: 2.0,
                     electronegativity: 0.5,
                     color: [0.76, 0.56, 0.96],
+                    preferred_angle_deg: 0.0,
+                    angle_stiffness: 0.0,
+                    allow_double_bond: false,
                     count: 20,
                 });
                 self.species.len() - 1

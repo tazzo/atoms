@@ -167,6 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut periodic_override = false;
     let mut dim_override: Option<u8> = None;
     let mut thermostat_temp: Option<f64> = None;
+    let mut profile = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -191,6 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--csv" => csv_path = Some(PathBuf::from(args.next().ok_or("missing --csv value")?)),
             "--log" => log_path = Some(PathBuf::from(args.next().ok_or("missing --log value")?)),
             "--periodic" => periodic_override = true,
+            "--profile" => profile = true,
             "--dim" => dim_override = Some(args.next().ok_or("missing --dim value")?.parse()?),
             "--temp" => thermostat_temp = Some(args.next().ok_or("missing --temp value")?.parse()?),
             "--list-keys" => {
@@ -242,6 +244,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut sim = Simulation::new(cfg.clone())?;
     sim.thermostat_temp = thermostat_temp;
+    sim.profiler.enabled = profile;
     let mut csv_writer = if let Some(path) = csv_path {
         let mut w = BufWriter::new(File::create(path)?);
         writeln!(
@@ -280,7 +283,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             println!(
                 "{:>7} {:>8} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>5} {:>4} {:>4}  {}",
-                "step", "time", "KE", "PE_bond", "E_stored", "PE_val", "E_total", "dE/E0", "bonds", "lock", "mols", "top molecules"
+                "step", "time", "KE", "PE_bond", "E_stored", "PE_val", "E_total", "dE/E0", "bonds", "dbl", "mols", "top molecules"
             );
         }
         OutputFormat::Jsonl => {
@@ -330,7 +333,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     total,
                     d.energy_drift_rel,
                     d.bond_count,
-                    d.locked_bond_count,
+                    d.double_bond_count,
                     d.molecules.bonded_molecules,
                     top_str
                 );
@@ -424,6 +427,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "done in {:.3}s ({:.0} steps/s) | max |dE/E0| = {:.3e} | max |dP| = {:.3e}",
                 elapsed, steps_per_sec, max_abs_e_drift, max_p_drift
             );
+            if profile {
+                print!("{}", sim.profiler.format_report());
+            }
         }
         OutputFormat::Jsonl => println!("{summary_json}"),
         OutputFormat::Csv => {}

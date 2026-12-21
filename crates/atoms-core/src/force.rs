@@ -33,6 +33,26 @@ pub fn pair_sigma(a: &SpeciesConfig, b: &SpeciesConfig) -> f64 {
     a.radius + b.radius
 }
 
+/// Core repulsion onset distance. When bonds are enabled, bondable pairs pull slightly
+/// closer (`bond_core_shrink * sigma_ij`) into a merged core so nothing passes between them.
+#[inline]
+pub fn pair_repulsion_sigma(forces: &ForceConfig, a: &SpeciesConfig, b: &SpeciesConfig) -> f64 {
+    let s = pair_sigma(a, b);
+    if forces.enable_bonds && a.max_valence > 0.0 && b.max_valence > 0.0 {
+        s * forces.bond_core_shrink.clamp(0.55, 1.0)
+    } else {
+        s
+    }
+}
+
+/// Extra π-bond energy factor for a double bond (`1.0` for single bond, `1.62` for double bond).
+/// Real chemistry analogy: C=C (614 kJ/mol) vs C-C (348 kJ/mol) -> +0.62× extra, so opening a
+/// double bond to add an incoming H (C-H) is energetically preferred!
+#[inline]
+pub fn bond_multiplicity_factor(mult: u8) -> f64 {
+    if mult >= 2 { 1.62 } else { 1.0 }
+}
+
 /// Pair covalent well depth D_ij (Pauling-inspired polarity + lone-pair weakening).
 ///
 /// - Polar bonds (e.g. O-H, N-H, C-O) are significantly stronger via `polarity_boost * |chi_i - chi_j|`.
@@ -79,7 +99,7 @@ pub fn pair_bond_cutoff(forces: &ForceConfig, a: &SpeciesConfig, b: &SpeciesConf
 ///   V_rep(r) = epsilon_rep * (1 - r / sigma)^4   for r < sigma
 ///
 /// Returns `(potential, dV_dr)`. Note force on i from j is `-dV_dr * (r_i - r_j) / r`.
-#[inline]
+#[inline(always)]
 pub fn soft_repulsion_scalar(r: f64, epsilon: f64, sigma: f64) -> (f64, f64) {
     if r >= sigma || sigma <= 0.0 || epsilon == 0.0 {
         return (0.0, 0.0);
@@ -158,7 +178,7 @@ pub fn bare_pair_potential(
 /// unless an incoming collision displaces an existing bond partner).
 ///
 /// Returns `(energy, dV_dC)`.
-#[inline]
+#[inline(always)]
 pub fn valence_barrier(coord: f64, max_valence: f64, k_val: f64, softness: f64) -> (f64, f64) {
     if k_val <= 0.0 {
         return (0.0, 0.0);
@@ -176,7 +196,8 @@ pub fn valence_barrier(coord: f64, max_valence: f64, k_val: f64, softness: f64) 
         (0.0, 0.0)
     } else {
         let eu = u.exp();
-        (w * (1.0 + eu).ln(), 1.0 / (1.0 + (-u).exp()))
+        let one_plus_eu = 1.0 + eu;
+        (w * one_plus_eu.ln(), eu / one_plus_eu)
     };
     // Add a smooth quadratic reinforcement above the offset so 3-body pileups cannot overwhelm the wall.
     let over = x.max(0.0);
@@ -281,7 +302,7 @@ pub fn builtin_force_terms() -> Vec<Box<dyn ForceTerm>> {
 }
 
 /// Smooth 1D wall repulsion pushing toward +direction when `dist < cutoff`.
-#[inline]
+#[inline(always)]
 pub fn soft_wall_1d(dist: f64, epsilon: f64, cutoff: f64) -> (f64, f64) {
     if dist >= cutoff || epsilon == 0.0 {
         return (0.0, 0.0);

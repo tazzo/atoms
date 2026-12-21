@@ -464,13 +464,31 @@ fn fill_instances(
                     b.order as f32,
                 )
             };
-            bonds_out.push(BondInstance {
-                a: [pa.x as f32, pa.y as f32],
-                b: [pb.x as f32, pb.y as f32],
-                width,
-                order: order_out,
-                color,
-            });
+            if b.multiplicity >= 2 {
+                let dx = pb.x - pa.x;
+                let dy = pb.y - pa.y;
+                let dlen = dx.hypot(dy).max(1e-6);
+                let off = 0.085;
+                let ox = (-dy / dlen * off) as f32;
+                let oy = (dx / dlen * off) as f32;
+                for sign in [-1.0_f32, 1.0_f32] {
+                    bonds_out.push(BondInstance {
+                        a: [pa.x as f32 + ox * sign, pa.y as f32 + oy * sign],
+                        b: [pb.x as f32 + ox * sign, pb.y as f32 + oy * sign],
+                        width: width * 0.68,
+                        order: order_out,
+                        color,
+                    });
+                }
+            } else {
+                bonds_out.push(BondInstance {
+                    a: [pa.x as f32, pa.y as f32],
+                    b: [pb.x as f32, pb.y as f32],
+                    width,
+                    order: order_out,
+                    color,
+                });
+            }
         }
     }
 }

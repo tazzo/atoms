@@ -235,12 +235,25 @@ pub fn compute_census(
     bonds: &[(usize, usize)],
     uf: &mut UnionFind,
 ) -> MoleculeCensus {
+    let ones: Vec<u8> = vec![1; bonds.len()];
+    compute_census_with_orders(n, particle_species, species, bonds, &ones, uf)
+}
+
+pub fn compute_census_with_orders(
+    n: usize,
+    particle_species: &[usize],
+    species: &[SpeciesConfig],
+    bonds: &[(usize, usize)],
+    bond_orders: &[u8],
+    uf: &mut UnionFind,
+) -> MoleculeCensus {
     uf.reset(n);
     let mut degrees = vec![0usize; n];
-    for &(i, j) in bonds {
+    for (idx, &(i, j)) in bonds.iter().enumerate() {
         uf.union(i, j);
-        degrees[i] += 1;
-        degrees[j] += 1;
+        let mult = bond_orders.get(idx).copied().unwrap_or(1).max(1) as usize;
+        degrees[i] += mult;
+        degrees[j] += mult;
     }
 
     let s_count = species.len();

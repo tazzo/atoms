@@ -309,9 +309,15 @@ pub fn build_ui(
                     ui.label(RichText::new("System & Molecules").strong());
                     ui.horizontal_wrapped(|ui| {
                         ui.monospace(format!("N={}", sim.particles.len()));
-                        ui.monospace(format!("bonds={} ({} lock)", diag.bond_count, diag.locked_bond_count));
+                        ui.monospace(format!(
+                            "bonds={} ({} lock, {} dbl)",
+                            diag.bond_count, diag.locked_bond_count, diag.double_bond_count
+                        ));
                         ui.monospace(format!("mols={}", diag.molecules.bonded_molecules));
                         ui.monospace(format!("max={}", diag.molecules.largest_size));
+                        if diag.quantum_swaps > 0 {
+                            ui.monospace(format!("Q={} ({}↑)", diag.quantum_swaps, diag.quantum_uphill_swaps));
+                        }
                     });
                     if !diag.molecules.top_formulas.is_empty() {
                         let summary: String = diag
@@ -349,6 +355,10 @@ pub fn build_ui(
 
                         ui.label(RichText::new("Valence penalty").color(Color32::from_rgb(240, 125, 165)));
                         ui.monospace(format!("{:>8.2}", diag.energy.valence));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Angular springs").color(Color32::from_rgb(135, 225, 210)));
+                        ui.monospace(format!("{:>8.2}", diag.energy.angle));
                         ui.end_row();
 
                         ui.label(RichText::new("Electrostatic").color(Color32::from_rgb(120, 185, 250)));
@@ -420,6 +430,9 @@ pub fn build_ui(
                         let mut changed = false;
                         changed |= ui.checkbox(&mut sim.config.forces.enable_bonds, "Enable covalent bonds").changed();
                         changed |= ui.checkbox(&mut sim.config.forces.enable_snap, "Snap-lock bonds (store KE)").changed();
+                        changed |= ui.checkbox(&mut sim.config.forces.enable_angles, "Angular springs (O 104.5°)").changed();
+                        changed |= ui.checkbox(&mut sim.config.forces.enable_double_bonds, "Carbon/O double bonds").changed();
+                        changed |= ui.checkbox(&mut sim.config.forces.enable_quantum_exchange, "Quantum bond exchange").changed();
                         changed |= ui.checkbox(&mut sim.config.forces.enable_electrostatics, "Enable electrostatics (χ)").changed();
                         changed |= ui
                             .add(egui::Slider::new(&mut sim.config.forces.repulsion_epsilon, 2.0..=40.0).text("Repulsion ε"))
@@ -465,6 +478,10 @@ pub fn build_ui(
                             .changed();
                         changed |= ui
                             .add(egui::Slider::new(&mut sim.config.forces.charge_transfer, 0.0..=2.0).text("Charge xfer"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut sim.config.forces.bond_core_shrink, 0.60..=1.0).text("Core shrink"))
+                            .on_hover_text("Pulls bonded atom cores closer so nothing passes between them")
                             .changed();
 
                         if changed {
@@ -808,6 +825,9 @@ pub fn build_ui(
                             radius: atoms_core::force::radius_from_mass(2.0),
                             max_valence: 3.0,
                             electronegativity: 0.60,
+                            preferred_angle_deg: 109.5,
+                            angle_stiffness: 1.5,
+                            allow_double_bond: false,
                             color: [0.95, 0.78, 0.32],
                             count: 20,
                         });

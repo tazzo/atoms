@@ -548,13 +548,39 @@ pub fn fill_instances_3d(
                     b.order as f32,
                 )
             };
-            bonds_out.push(BondInstance3D {
-                a: [pa.x as f32, pa.y as f32, pa.z as f32],
-                b: [pb.x as f32, pb.y as f32, pb.z as f32],
-                width,
-                order: order_out,
-                color,
-            });
+            if b.multiplicity >= 2 {
+                // Draw double bonds as crisp twin parallel sticks!
+                let dir = [pb.x - pa.x, pb.y - pa.y, pb.z - pa.z];
+                let perp_raw = if dir[1].abs() < 0.8 * dir[0].hypot(dir[2]).max(1e-6) {
+                    [-dir[2], 0.0, dir[0]]
+                } else {
+                    [dir[1], -dir[0], 0.0]
+                };
+                let plen = (perp_raw[0] * perp_raw[0] + perp_raw[1] * perp_raw[1] + perp_raw[2] * perp_raw[2])
+                    .sqrt()
+                    .max(1e-6);
+                let off = 0.085;
+                let ox = (perp_raw[0] / plen * off) as f32;
+                let oy = (perp_raw[1] / plen * off) as f32;
+                let oz = (perp_raw[2] / plen * off) as f32;
+                for sign in [-1.0_f32, 1.0_f32] {
+                    bonds_out.push(BondInstance3D {
+                        a: [pa.x as f32 + ox * sign, pa.y as f32 + oy * sign, pa.z as f32 + oz * sign],
+                        b: [pb.x as f32 + ox * sign, pb.y as f32 + oy * sign, pb.z as f32 + oz * sign],
+                        width: width * 0.68,
+                        order: order_out,
+                        color,
+                    });
+                }
+            } else {
+                bonds_out.push(BondInstance3D {
+                    a: [pa.x as f32, pa.y as f32, pa.z as f32],
+                    b: [pb.x as f32, pb.y as f32, pb.z as f32],
+                    width,
+                    order: order_out,
+                    color,
+                });
+            }
         }
     }
 }

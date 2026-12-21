@@ -46,7 +46,7 @@ use crate::cell_list::CellList;
 use crate::config::{BoundaryMode, SimConfig};
 use crate::force::{
     bond_multiplicity_factor, bond_order, elec_kernel, pair_lock_multiplier,
-    pair_repulsion_sigma, pair_sigma, pair_well_depth, soft_repulsion_scalar, soft_wall_1d,
+    pair_repulsion_sigma, pair_well_depth, soft_repulsion_scalar, soft_wall_1d,
     valence_barrier,
 };
 use crate::molecules::{compute_census_with_orders, MoleculeCensus, UnionFind};
@@ -159,7 +159,6 @@ struct BondPairCache {
 /// calls inside hot inner loops.
 #[derive(Clone, Copy, Debug, Default)]
 struct PairParams {
-    sigma: f64,
     rep_sigma: f64,
     cut_sq: f64,
     d_ij: f64,
@@ -174,11 +173,10 @@ impl PairParams {
         let forces = &config.forces;
         let si = &config.species[si_idx];
         let sj = &config.species[sj_idx];
-        let sigma = pair_sigma(si, sj);
         let rep_sigma = pair_repulsion_sigma(forces, si, sj);
         let outer = forces.bond_outer;
         let cut = if forces.enable_bonds && outer > 0.0 {
-            (sigma + outer).max(rep_sigma)
+            rep_sigma + outer
         } else {
             rep_sigma
         };
@@ -186,7 +184,6 @@ impl PairParams {
         let lock_mult = pair_lock_multiplier(forces, si, sj);
         let dq_dbo = forces.charge_transfer * (sj.electronegativity - si.electronegativity);
         Self {
-            sigma,
             rep_sigma,
             cut_sq: cut * cut,
             d_ij,
@@ -368,7 +365,7 @@ impl Simulation {
                 self.particles[i].species_idx,
                 self.particles[j].species_idx,
             );
-            let (bo, _) = bond_order(r, pp.sigma, pp.outer);
+            let (bo, _) = bond_order(r, pp.rep_sigma, pp.outer);
             if let Some(lb) = self.locked_bonds.get_mut(&(i, j)) {
                 let eff_mult = pp.lock_mult * bond_multiplicity_factor(lb.multiplicity);
                 let latch = ((eff_mult - 1.0) * pp.d_ij * bo).max(0.0);
@@ -634,7 +631,7 @@ impl Simulation {
                 }
                 continue;
             }
-            if b.order < 0.92 {
+            if b.order < 0.78 {
                 continue;
             }
 
@@ -650,19 +647,21 @@ impl Simulation {
             if r < 1e-10 {
                 continue;
             }
-            let n_hat = b.delta * (1.0 / r);
             let mi = self.particles[b.i].mass;
             let mj = self.particles[b.j].mass;
             let mu = (mi * mj) / (mi + mj);
 
+            // Damp the FULL relative velocity vector (radial + tangential) so off-center
+            // glancing H+O collisions stick instead of slingshotting around at high speed!
+            // Linear momentum is still 100% conserved (`-(mu/mi)*dv + (mu/mj)*dv = 0`).
             let v_rel = self.particles[b.i].vel - self.particles[b.j].vel;
-            let v_par = v_rel.dot(n_hat);
-            let e_par = 0.5 * mu * v_par * v_par;
+            let v_rel_sq = v_rel.norm_sq();
+            let e_rel = 0.5 * mu * v_rel_sq;
 
             let d_ij = pair_well_depth(&self.config.forces, si, sj);
             let lock_mult = pair_lock_multiplier(&self.config.forces, si, sj);
-            let want_absorbed = e_par * (1.0 - alpha * alpha);
-            let absorbed = if v_par.abs() > 1e-6 {
+            let want_absorbed = e_rel * (1.0 - alpha * alpha);
+            let absorbed = if v_rel_sq > 1e-12 {
                 want_absorbed.min(d_ij)
             } else {
                 0.0
@@ -672,13 +671,12 @@ impl Simulation {
 
             if total_stored > 1e-12 {
                 if absorbed > 1e-12 {
-                    let remaining_e = (e_par - absorbed).max(0.0);
-                    let target_sign = if v_par >= 0.0 { 1.0 } else { -1.0 };
-                    let v_new = target_sign * (2.0 * remaining_e / mu).sqrt();
-                    let dv_remove = v_par - v_new;
+                    let remaining_e = (e_rel - absorbed).max(0.0);
+                    let v_scale = (remaining_e / e_rel).sqrt();
+                    let dv_remove = v_rel * (1.0 - v_scale);
 
-                    self.particles[b.i].vel -= n_hat * ((mu / mi) * dv_remove);
-                    self.particles[b.j].vel += n_hat * ((mu / mj) * dv_remove);
+                    self.particles[b.i].vel -= dv_remove * (mu / mi);
+                    self.particles[b.j].vel += dv_remove * (mu / mj);
                     if is_2d {
                         self.particles[b.i].vel.zero_z();
                         self.particles[b.j].vel.zero_z();
@@ -739,7 +737,7 @@ impl Simulation {
                     if is_2d {
                         delta.zero_z();
                     }
-                    let (bo, _) = bond_order(delta.norm(), pair_sigma(si, sj), self.config.forces.bond_outer);
+                    let (bo, _) = bond_order(delta.norm(), pair_repulsion_sigma(&self.config.forces, si, sj), self.config.forces.bond_outer);
                     let d_base = pair_well_depth(&self.config.forces, si, sj)
                         * pair_lock_multiplier(&self.config.forces, si, sj);
                     let pi_cost = (bond_multiplicity_factor(2) - 1.0) * d_base * bo;
@@ -792,7 +790,7 @@ impl Simulation {
             let r = delta.norm();
             let si = &self.config.species[self.particles[i].species_idx];
             let sj = &self.config.species[self.particles[j].species_idx];
-            let sigma = pair_sigma(si, sj);
+            let sigma = pair_repulsion_sigma(&self.config.forces, si, sj);
             let (bo, _) = bond_order(r, sigma, self.config.forces.bond_outer);
             if bo <= 0.20 {
                 let d_ij = pair_well_depth(&self.config.forces, si, sj);
@@ -875,7 +873,7 @@ impl Simulation {
             let r = delta.norm();
             let si = &self.config.species[self.particles[i].species_idx];
             let sj = &self.config.species[self.particles[j].species_idx];
-            let (bo, _) = bond_order(r, pair_sigma(si, sj), self.config.forces.bond_outer);
+            let (bo, _) = bond_order(r, pair_repulsion_sigma(&self.config.forces, si, sj), self.config.forces.bond_outer);
             let lock_mult = pair_lock_multiplier(&self.config.forces, si, sj)
                 * bond_multiplicity_factor(lb.multiplicity);
             let pe_jump = (lock_mult - 1.0) * pair_well_depth(&self.config.forces, si, sj) * bo;
@@ -995,11 +993,11 @@ impl Simulation {
                     return;
                 }
                 let r = r_sq.sqrt();
-                let (bo, dbo_dr) = if do_bonds && pp.outer > 0.0 && r < pp.sigma + pp.outer {
-                    if r <= pp.sigma {
+                let (bo, dbo_dr) = if do_bonds && pp.outer > 0.0 && r < pp.rep_sigma + pp.outer {
+                    if r <= pp.rep_sigma {
                         (1.0, 0.0)
                     } else {
-                        let t = (r - pp.sigma) * pp.inv_outer;
+                        let t = (r - pp.rep_sigma) * pp.inv_outer;
                         let t2 = t * t;
                         let t3 = t2 * t;
                         (
@@ -1054,7 +1052,7 @@ impl Simulation {
                 }
                 let r = r_sq.sqrt();
                 let (bo, dbo_dr) = if do_bonds {
-                    bond_order(r, pp.sigma, pp.outer)
+                    bond_order(r, pp.rep_sigma, pp.outer)
                 } else {
                     (0.0, 0.0)
                 };
@@ -2317,7 +2315,7 @@ mod tests {
         let mut cfg = SimConfig::carbohydrates();
         cfg.dimension = 3;
         cfg.box_size = [18.0, 18.0, 18.0];
-        cfg.boundary = BoundaryMode::Periodic;
+        cfg.boundary = BoundaryMode::SoftWalls;
         for sp in &mut cfg.species {
             sp.count = 0;
         }
@@ -2394,14 +2392,14 @@ mod tests {
 
         // 1. Medium outward speed (KE ≈ 18.1): breaks symmetric 1.0x well (14.0), trapped by 2.0x well (27.9)!
         let mut sym = make_sim(1.0);
-        sym.step_n(1_500);
+        sym.step_n(2_100);
         assert_eq!(sym.diagnostics().locked_bond_count, 1);
         set_outward(&mut sym, 6.2);
         sym.step_n(1_500);
         let sym_after = sym.diagnostics();
 
         let mut asym = make_sim(2.0);
-        asym.step_n(1_500);
+        asym.step_n(2_100);
         let locked_asym = asym.diagnostics();
         assert_eq!(locked_asym.locked_bond_count, 1);
         assert!(

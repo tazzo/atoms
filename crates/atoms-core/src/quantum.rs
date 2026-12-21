@@ -1,5 +1,5 @@
 use crate::config::{BoundaryMode, ForceConfig, SimConfig};
-use crate::force::{bond_order, pair_lock_multiplier, pair_sigma, pair_well_depth};
+use crate::force::{bond_order, pair_lock_multiplier, pair_repulsion_sigma, pair_well_depth};
 use crate::rng::Rng;
 use crate::sim::{BondMap, LockedBond};
 use crate::vec::Vec3;
@@ -207,7 +207,7 @@ fn locked_bond_eval(
     let sj = &config.species[species_ids[j]];
     let delta = pair_delta(positions[i], positions[j], is_2d, is_periodic, box_size);
     let r = delta.norm();
-    let (bo, _) = bond_order(r, pair_sigma(si, sj), forces.bond_outer);
+    let (bo, _) = bond_order(r, pair_repulsion_sigma(forces, si, sj), forces.bond_outer);
     let d_base = pair_well_depth(forces, si, sj);
     let d_eff = d_base * pair_lock_multiplier(forces, si, sj);
     (bo, d_eff, d_base)

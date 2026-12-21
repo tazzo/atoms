@@ -88,10 +88,12 @@ pub fn pair_lock_multiplier(forces: &ForceConfig, a: &SpeciesConfig, b: &Species
     1.0 + (m - 1.0) * ratio
 }
 
-/// Pair bond-order outer cutoff r_b = sigma_ij + bond_outer.
+/// Pair bond-order outer cutoff r_b = rep_sigma_ij + bond_outer.
+/// Anchoring the bond-order inner edge to `rep_sigma_ij` removes the flat plateau
+/// between core contact and `sigma_ij`, keeping bonded atoms tightly nestled together.
 #[inline]
 pub fn pair_bond_cutoff(forces: &ForceConfig, a: &SpeciesConfig, b: &SpeciesConfig) -> f64 {
-    pair_sigma(a, b) + forces.bond_outer
+    pair_repulsion_sigma(forces, a, b) + forces.bond_outer
 }
 
 /// Smooth soft-sphere repulsion:
@@ -157,7 +159,7 @@ pub fn bare_pair_potential(
     b: &SpeciesConfig,
     r: f64,
 ) -> f64 {
-    let sigma = pair_sigma(a, b);
+    let sigma = pair_repulsion_sigma(forces, a, b);
     let (v_rep, _) = soft_repulsion_scalar(r, forces.repulsion_epsilon, sigma);
     let mut v = v_rep;
     if forces.enable_bonds {
@@ -221,7 +223,7 @@ pub fn effective_pair_potential(
     charge_b: f64,
     r: f64,
 ) -> f64 {
-    let sigma = pair_sigma(a, b);
+    let sigma = pair_repulsion_sigma(forces, a, b);
     let (v_rep, _) = soft_repulsion_scalar(r, forces.repulsion_epsilon, sigma);
     let mut v = v_rep;
 
@@ -289,7 +291,7 @@ impl ForceTerm for CovalentBondTerm {
         cfg.enable_bonds && cfg.bond_depth > 0.0
     }
     fn pair_potential(&self, cfg: &ForceConfig, a: &SpeciesConfig, b: &SpeciesConfig, r: f64) -> (f64, f64) {
-        let sigma = pair_sigma(a, b);
+        let sigma = pair_repulsion_sigma(cfg, a, b);
         let d_ij = pair_well_depth(cfg, a, b);
         let (bo, dbo_dr) = bond_order(r, sigma, cfg.bond_outer);
         (-d_ij * bo, -d_ij * dbo_dr)

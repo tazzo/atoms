@@ -12,6 +12,7 @@ pub enum MoleculeCategory {
     Aromatic,
     Oxygenated,
     Amine,
+    Sugar,
 }
 
 impl MoleculeCategory {
@@ -22,6 +23,7 @@ impl MoleculeCategory {
             Self::Aromatic => "Aromatici",
             Self::Oxygenated => "Ossigenati",
             Self::Amine => "Ammine",
+            Self::Sugar => "Zuccheri",
         }
     }
 }
@@ -161,6 +163,7 @@ pub fn builtin_molecule_templates() -> Vec<MoleculeTemplate> {
         ethanol_tpl(&fc),
         acetone_tpl(&fc),
         methylamine_tpl(&fc),
+        glucose_tpl(&fc),
     ]
 }
 
@@ -728,14 +731,159 @@ fn methylamine_tpl(fc: &ForceConfig) -> MoleculeTemplate {
     finish("methylamine", "Metilammina", "CH5N", MoleculeCategory::Amine, atoms, bonds)
 }
 
+/// β-D-glucopyranose (chair conformation, all-equatorial `-OH` and `-CH2OH` groups).
+fn glucose_tpl(fc: &ForceConfig) -> MoleculeTemplate {
+    let lcc = ideal_bond_len("C", "C", fc);
+    let lco = ideal_bond_len("C", "O", fc);
+    let lch = ideal_bond_len("C", "H", fc);
+    let loh = ideal_bond_len("O", "H", fc);
+    let ring_r = 0.5 * (lcc + lco) * 1.04;
+    let chair_z = lcc * 0.24;
+
+    let mut atoms = Vec::with_capacity(24);
+    let mut bonds = Vec::with_capacity(24);
+
+    // Ring indices: 0=C1, 1=C2, 2=C3, 3=C4, 4=C5, 5=O5
+    // Angle layout puts O5 at upper-right (60°), C1 at 0°, C2 at -60°, C3 at -120°, C4 at 180°, C5 at 120°.
+    let ring_angles_deg = [0.0_f64, -60.0, -120.0, 180.0, 120.0, 60.0];
+    let ring_syms = ["C", "C", "C", "C", "C", "O"];
+    for i in 0..6 {
+        let a = ring_angles_deg[i].to_radians();
+        let z = if i % 2 == 0 { chair_z } else { -chair_z };
+        atoms.push(atom(
+            ring_syms[i],
+            [0.52 * a.cos() as f32, 0.52 * -a.sin() as f32],
+            [ring_r * a.cos(), ring_r * a.sin(), z],
+        ));
+    }
+    for i in 0..6 {
+        bonds.push(bond(i, (i + 1) % 6, 1));
+    }
+
+    let pos3 = |atoms: &[TemplateAtom], idx: usize| {
+        Vec3::new(atoms[idx].pos3d[0], atoms[idx].pos3d[1], atoms[idx].pos3d[2])
+    };
+
+    // Helper: add bent -OH substituent attached to carbon `c_idx` pointing roughly along `dir_out`.
+    let add_oh = |atoms: &mut Vec<TemplateAtom>,
+                  bonds: &mut Vec<TemplateBond>,
+                  c_idx: usize,
+                  dir_out: Vec3,
+                  p2_o: [f32; 2],
+                  p2_h: [f32; 2]| {
+        let pc = pos3(atoms, c_idx);
+        let d = dir_out * (1.0 / dir_out.norm().max(1e-9));
+        let po = pc + d * lco;
+        let o_idx = atoms.len();
+        atoms.push(atom("O", p2_o, [po.x, po.y, po.z]));
+        bonds.push(bond(c_idx, o_idx, 1));
+
+        // Bent C-O-H (~104.5°): rotate slightly away from the ring center in XY/Z.
+        let h_dirs = complete_tetra_dirs(&[d * -1.0], 1);
+        let ph = po + h_dirs[0] * loh;
+        let h_idx = atoms.len();
+        atoms.push(atom("H", p2_h, [ph.x, ph.y, ph.z]));
+        bonds.push(bond(o_idx, h_idx, 1));
+        d
+    };
+
+    // Carbons C1..C4: each gets one equatorial -OH (all equatorial in β-D-glucose) and one axial -H.
+    for i in 0..4 {
+        let pc = pos3(&atoms, i);
+        let d_prev = pos3(&atoms, (i + 5) % 6) - pc;
+        let d_next = pos3(&atoms, (i + 1) % 6) - pc;
+        let a = ring_angles_deg[i].to_radians();
+        let eq_dirs = complete_tetra_dirs(&[d_prev, d_next], 2);
+        let radial = Vec3::new(a.cos(), a.sin(), 0.0);
+        // Pick the more radially outward direction for -OH and the axial one for -H.
+        let (d_oh, d_h) = if eq_dirs[0].dot(radial) >= eq_dirs[1].dot(radial) {
+            (eq_dirs[0], eq_dirs[1])
+        } else {
+            (eq_dirs[1], eq_dirs[0])
+        };
+        let r2_o = 0.86_f32;
+        let r2_h = 1.10_f32;
+        let h_ang = a + if i % 2 == 0 { 0.20 } else { -0.20 };
+        add_oh(
+            &mut atoms,
+            &mut bonds,
+            i,
+            d_oh,
+            [r2_o * a.cos() as f32, r2_o * -a.sin() as f32],
+            [r2_h * h_ang.cos() as f32, r2_h * -h_ang.sin() as f32],
+        );
+        let ph = pc + d_h * lch;
+        let h_idx = atoms.len();
+        let h_r2 = 0.30_f32;
+        atoms.push(atom("H", [h_r2 * a.cos() as f32, h_r2 * -a.sin() as f32], [ph.x, ph.y, ph.z]));
+        bonds.push(bond(i, h_idx, 1));
+    }
+
+    // C5 (index 4): one equatorial -CH2OH group (C6 -> O6 -> H + 2xH) and one axial -H.
+    {
+        let i = 4;
+        let pc5 = pos3(&atoms, i);
+        let d_prev = pos3(&atoms, 3) - pc5;
+        let d_next = pos3(&atoms, 5) - pc5;
+        let a = ring_angles_deg[i].to_radians();
+        let eq_dirs = complete_tetra_dirs(&[d_prev, d_next], 2);
+        let radial = Vec3::new(a.cos(), a.sin(), 0.0);
+        let (d_c6, d_h5) = if eq_dirs[0].dot(radial) >= eq_dirs[1].dot(radial) {
+            (eq_dirs[0], eq_dirs[1])
+        } else {
+            (eq_dirs[1], eq_dirs[0])
+        };
+        let pc6 = pc5 + d_c6 * lcc;
+        let c6_idx = atoms.len();
+        atoms.push(atom("C", [-0.54, -0.78], [pc6.x, pc6.y, pc6.z]));
+        bonds.push(bond(i, c6_idx, 1));
+
+        // C6 substituents: 1x -OH (pointing outward away from ring) and 2x -H.
+        let c6_dirs = complete_tetra_dirs(&[pc5 - pc6], 3);
+        let (best_o_idx, _) = c6_dirs
+            .iter()
+            .enumerate()
+            .max_by(|(_, u), (_, v)| u.dot(radial).total_cmp(&v.dot(radial)))
+            .unwrap();
+        let d_o6 = c6_dirs[best_o_idx];
+        add_oh(
+            &mut atoms,
+            &mut bonds,
+            c6_idx,
+            d_o6,
+            [-0.92, -0.82],
+            [-1.12, -0.62],
+        );
+        let mut h2_k = 0;
+        for (idx, d) in c6_dirs.into_iter().enumerate() {
+            if idx == best_o_idx {
+                continue;
+            }
+            let ph = pc6 + d * lch;
+            let h_idx = atoms.len();
+            let p2 = if h2_k == 0 { [-0.30, -0.96] } else { [-0.56, -1.04] };
+            h2_k += 1;
+            atoms.push(atom("H", p2, [ph.x, ph.y, ph.z]));
+            bonds.push(bond(c6_idx, h_idx, 1));
+        }
+
+        let ph5 = pc5 + d_h5 * lch;
+        let h5_idx = atoms.len();
+        atoms.push(atom("H", [-0.15, -0.26], [ph5.x, ph5.y, ph5.z]));
+        bonds.push(bond(i, h5_idx, 1));
+    }
+
+    finish("glucose", "Glucosio", "C6H12O6", MoleculeCategory::Sugar, atoms, bonds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn all_16_templates_have_valid_valence_and_no_overlaps() {
+    fn all_templates_have_valid_valence_and_no_overlaps() {
         let templates = builtin_molecule_templates();
-        assert_eq!(templates.len(), 16, "expected all 16 requested molecule templates");
+        assert_eq!(templates.len(), 17, "expected all 17 built-in molecule templates (incl. glucose)");
 
         for tpl in &templates {
             let mut bond_sum = vec![0usize; tpl.atoms.len()];

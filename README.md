@@ -18,10 +18,13 @@ The long-term goal is a fast, programmable sandbox where simple, energy-conservi
   - **Molecule tracking**: **Union-Find** connected components and Hill-like formula census (`H2`, `HO`, `H2O`, `CO`, `CHO`, `CH2O`, ...).
 - **Headless CLI (`crates/atoms-cli`)**: Fast runner reporting `KE`, `PE_bond`, `PE_val`, `PE_elec`, `E_total`, `dE/E0`, bonds, molecule count, and top formulas (plus `--csv`).
 - **Interactive & Headless GPU Viewer (`crates/atoms-viewer`)**:
-  - Cross-platform `wgpu` + `egui` interface with **collapsible side panel** (Play/Pause/Step/Reset/Screenshot, presets, live energy breakdown & sparkline chart, molecule census, color mode `Species`/`Charge`/`Speed`, live force sliders, and **pair action-potential plot `V(r)`**).
-  - **Clickable atoms** (works paused or running!) open a floating **Inspector pop-up** with position, speed, `KE`, coordination `C/V`, partial charge `q`, active bonds, live effective **`V_eff(r)` potential curve** (showing how neighboring bonds shift the escape energy), and a **`Kick (+3.0 speed)`** button to test bond breaking.
+  - Cross-platform `wgpu` + `egui` interface supporting **live 2D Box ↔ 3D Cube** switching (`View: 2D Box | 3D Cube` or `--dim 2|3`):
+    - **2D Box**: shaded spheres, bond sticks colored by polarity and scaled by bond order, pan + zoom.
+    - **3D Cube**: 12-edge wireframe cube with floor grid, ray-shaded impostor spheres with exact `@builtin(frag_depth)` occlusion, camera-facing cylindrical bond sticks, sRGB-linearized CPK colors, atmospheric depth fade, orbit camera (`--orbit YAW,PITCH`), and projected 3D click-picking.
+  - Collapsible side panel (Play/Pause/Step/Reset/Screenshot, presets, live energy breakdown & sparkline chart, molecule census, color mode `Species`/`Charge`/`Speed`, live force sliders, and **pair action-potential plot `V(r)`**).
+  - **Clickable atoms** (works paused or running, 2D and 3D!) open a floating **Inspector pop-up** with position, speed, `KE`, coordination `C/V`, partial charge `q`, active bonds, live effective **`V_eff(r)` potential curve** (showing how neighboring bonds shift the escape energy), and a **`Kick (+3.0 speed)`** button to test bond breaking.
   - **Autonomous headless screenshots**: render world + full `egui` UI offscreen to PNG without opening a window!
-  - Controls: `Space` pause/resume • `R` reset • `S` save screenshot • `P` toggle side panel • `Esc` quit • Left-click inspect atom • Scroll zoom • Right-drag pan.
+  - Controls: `Space` pause/resume • `R` reset • `S` save screenshot • `P` toggle side panel • `Esc` quit • Left-click inspect atom • Scroll zoom • Right-drag pan (2D) / orbit (3D).
 
 ## Quick Start
 
@@ -42,10 +45,13 @@ cargo run --release -p atoms-cli -- \
 # Discover all tunable CLI keys
 cargo run --release -p atoms-cli -- --list-keys
 
-# Run interactive 2D GUI viewer (also accepts --set, --species, --dump-config)
+# Run interactive 2D or 3D Cube GUI viewer (also accepts --set, --species, --dump-config)
 cargo run --release -p atoms-viewer -- --config config/default.toml
+cargo run --release -p atoms-viewer -- --dim 3
 
-# Capture headless PNG screenshots of ANY UI state (menus, pop-ups, zoom, colors)
+# Capture headless PNG screenshots of ANY 2D/3D UI state (menus, pop-ups, orbit, zoom, colors)
+cargo run --release -p atoms-viewer -- --headless --preset organic --dim 3 --steps 10000 --orbit 0.62,0.36 --select auto --inspector-pos 18,18 --screenshot screenshots/cube3d-chon.png
+cargo run --release -p atoms-viewer -- --headless --preset simple --dim 3 --steps 10000 --orbit -0.85,0.52 --screenshot screenshots/cube3d-water.png
 cargo run --release -p atoms-viewer -- --headless --preset organic --steps 4000 --forces-open --scroll-panel 360 --plot O,O --screenshot screenshots/ui-forces-open.png
 cargo run --release -p atoms-viewer -- --headless --preset organic --steps 4000 --scroll-panel 360 --open-combo sp_b --screenshot screenshots/ui-combo-open.png
 cargo run --release -p atoms-viewer -- --headless --preset organic --steps 4000 --select auto --focus-selected --zoom 3.0 --color charge --inspector-pos 18,18 --screenshot screenshots/ui-zoomed-inspector.png
@@ -65,4 +71,4 @@ cargo run --release -p atoms-viewer -- --headless --preset organic --steps 4000 
 1. **Prototype 1 (done)**: Repulsion-only 2D collisions, Velocity Verlet `f64`, headless CLI + `wgpu` viewer.
 2. **Phase 2 (done)**: Cell lists, bond-order chemistry, valence limits, electronegativity/partial charges, Union-Find formulas, `egui` side panel, atom inspector, `V(r)`/`V_eff(r)` plots, live & headless screenshots.
 3. **Next (`TAZ-17`)**: Weisfeiler-Lehman / exact canonical molecule isomorphism (`petgraph`/`graph-canon`) + balanced hot/cold thermal gradient walls.
-4. **Scale-up & 3D (`TAZ-18`)**: 3D viewer, `rayon` multi-core CPU, optional `wgpu` compute shaders, Linux + Windows CI builds.
+4. **Scale-up & 3D (`TAZ-18`, in progress)**: 3D Cube viewer done; `rayon` multi-core CPU, optional `wgpu` compute shaders, Linux + Windows CI builds remaining.

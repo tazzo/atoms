@@ -40,6 +40,7 @@ pub struct UiState {
     pub energy_history: VecDeque<EnergySample>,
     pub pending_preset: Option<&'static str>,
     pub pending_apply_config: Option<SimConfig>,
+    pub pending_switch_dim: Option<u8>,
     pub pending_reset: bool,
     pub pending_step_once: bool,
     pub pending_screenshot: bool,
@@ -69,6 +70,7 @@ impl UiState {
             energy_history: VecDeque::with_capacity(240),
             pending_preset: None,
             pending_apply_config: None,
+            pending_switch_dim: None,
             pending_reset: false,
             pending_step_once: false,
             pending_screenshot: false,
@@ -220,6 +222,18 @@ pub fn build_ui(
                                 ui_state.draft_config = Some(sim.config.clone());
                                 ui_state.refresh_presets();
                             }
+                        }
+                    });
+
+                    // Dimension switch (2D plane <-> 3D cube)
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("View:").weak());
+                        if ui.selectable_label(sim.config.dimension == 2, "2D Box").clicked() && sim.config.dimension != 2 {
+                            ui_state.pending_switch_dim = Some(2);
+                        }
+                        if ui.selectable_label(sim.config.dimension == 3, "3D Cube").clicked() && sim.config.dimension != 3 {
+                            ui_state.pending_switch_dim = Some(3);
                         }
                     });
 
@@ -460,9 +474,13 @@ pub fn build_ui(
 
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Click any atom to inspect • Scroll zoom • Right-drag pan")
-                            .small()
-                            .weak(),
+                        RichText::new(if sim.config.dimension == 3 {
+                            "Click atom inspect • Right-drag orbit • Scroll zoom"
+                        } else {
+                            "Click any atom to inspect • Scroll zoom • Right-drag pan"
+                        })
+                        .small()
+                        .weak(),
                     );
                 });
             });
@@ -510,7 +528,11 @@ pub fn build_ui(
             win.show(ctx, |ui| {
                     egui::Grid::new("atom_grid").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
                         ui.label("Position");
-                        ui.monospace(format!("({:.2}, {:.2})", p.pos.x, p.pos.y));
+                        if sim.config.dimension == 3 {
+                            ui.monospace(format!("({:.1}, {:.1}, {:.1})", p.pos.x, p.pos.y, p.pos.z));
+                        } else {
+                            ui.monospace(format!("({:.2}, {:.2})", p.pos.x, p.pos.y));
+                        }
                         ui.end_row();
                         ui.label("Speed / KE");
                         ui.monospace(format!("{:.2}  /  {:.2}", p.vel.norm(), ke));

@@ -1,3 +1,4 @@
+mod render3d;
 mod ui;
 
 use std::env;
@@ -10,6 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use atoms_core::{BoundaryMode, Diagnostics, SimConfig, Simulation};
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::ScreenDescriptor;
+use render3d::{fill_instances_3d, AtomInstance3D, BondInstance3D, Camera3D, WorldRenderer3D};
 use ui::{build_ui, ColorMode, UiState};
 use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
@@ -595,6 +597,7 @@ struct ShotOptions {
     open_combo: Option<String>,
     zoom: f64,
     pan: Option<[f64; 2]>,
+    orbit: Option<[f64; 2]>,
     focus_selected: bool,
     kick: Option<(usize, f64)>,
     thermostat_temp: Option<f64>,
@@ -709,39 +712,72 @@ fn render_headless_screenshot(
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
     let mut world = WorldRenderer::new(&device, format);
-    let mut camera = Camera2D::new(sim.config.box_size);
-    camera.zoom = opts.zoom.clamp(0.4, 10.0);
-    if let Some(pan) = opts.pan {
-        camera.center = pan;
-    } else if opts.focus_selected {
-        if let Some(idx) = ui_state.selected_atom {
-            let p = sim.particles[idx].pos;
-            camera.center = [p.x, p.y];
-        }
-    }
+    let mut world3d = WorldRenderer3D::new(&device, format, opts.width, opts.height);
     let sim_width = if opts.panel_open {
         opts.width.saturating_sub(320)
     } else {
         opts.width
     };
-    let uniforms = camera.uniforms(sim_width as f32, opts.height as f32, sim.config.box_size);
-
-    let mut atom_inst = Vec::new();
-    let mut bond_inst = Vec::new();
-    fill_instances(&sim, &ui_state, &mut atom_inst, &mut bond_inst);
-    world.upload(&device, &queue, &uniforms, &atom_inst, &bond_inst);
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("headless-encoder"),
     });
-    world.encode(
-        &mut encoder,
-        &view,
-        [0, 0, sim_width, opts.height],
-        atom_inst.len() as u32,
-        bond_inst.len() as u32,
-        true,
-    );
+
+    let drawn_bonds: usize;
+    if sim.config.dimension == 3 {
+        let mut cam3d = Camera3D::new(sim.config.box_size);
+        cam3d.zoom = opts.zoom.clamp(0.35, 10.0);
+        if let Some([yaw, pitch]) = opts.orbit {
+            cam3d.yaw = yaw;
+            cam3d.pitch = pitch.clamp(-1.45, 1.45);
+        }
+        if opts.focus_selected {
+            if let Some(idx) = ui_state.selected_atom {
+                let p = sim.particles[idx].pos;
+                cam3d.center = [p.x, p.y, p.z];
+            }
+        }
+        let u3d = cam3d.uniforms(sim_width as f32, opts.height as f32, sim.config.box_size);
+        let mut atoms3d = Vec::new();
+        let mut bonds3d = Vec::new();
+        fill_instances_3d(&sim, &ui_state, &mut atoms3d, &mut bonds3d);
+        drawn_bonds = bonds3d.len();
+        world3d.ensure_depth_size(&device, opts.width, opts.height);
+        world3d.upload(&device, &queue, &u3d, &atoms3d, &bonds3d);
+        world3d.encode(
+            &mut encoder,
+            &view,
+            [0, 0, sim_width, opts.height],
+            atoms3d.len() as u32,
+            bonds3d.len() as u32,
+        );
+    } else {
+        let mut camera = Camera2D::new(sim.config.box_size);
+        camera.zoom = opts.zoom.clamp(0.4, 10.0);
+        if let Some(pan) = opts.pan {
+            camera.center = pan;
+        } else if opts.focus_selected {
+            if let Some(idx) = ui_state.selected_atom {
+                let p = sim.particles[idx].pos;
+                camera.center = [p.x, p.y];
+            }
+        }
+        let uniforms = camera.uniforms(sim_width as f32, opts.height as f32, sim.config.box_size);
+
+        let mut atom_inst = Vec::new();
+        let mut bond_inst = Vec::new();
+        fill_instances(&sim, &ui_state, &mut atom_inst, &mut bond_inst);
+        drawn_bonds = bond_inst.len();
+        world.upload(&device, &queue, &uniforms, &atom_inst, &bond_inst);
+        world.encode(
+            &mut encoder,
+            &view,
+            [0, 0, sim_width, opts.height],
+            atom_inst.len() as u32,
+            bond_inst.len() as u32,
+            true,
+        );
+    }
 
     if opts.show_ui {
         let egui_ctx = egui::Context::default();
@@ -808,7 +844,7 @@ fn render_headless_screenshot(
         diag.step,
         sim.particles.len(),
         diag.bond_count,
-        bond_inst.len(),
+        drawn_bonds,
         diag.molecules.bonded_molecules,
         ui_state.selected_atom,
         diag.energy.total(),
@@ -826,6 +862,7 @@ struct GpuState {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     world: WorldRenderer,
+    world3d: WorldRenderer3D,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
@@ -838,8 +875,11 @@ struct App {
     paused: bool,
     ui_state: UiState,
     camera: Camera2D,
+    camera3d: Camera3D,
     atoms_inst: Vec<AtomInstance>,
     bonds_inst: Vec<BondInstance>,
+    atoms3d_inst: Vec<AtomInstance3D>,
+    bonds3d_inst: Vec<BondInstance3D>,
     cursor_pos: [f32; 2],
     panning: bool,
     last_pan_pos: [f32; 2],
@@ -853,6 +893,7 @@ impl App {
     fn new(mut sim: Simulation) -> Self {
         let diag = sim.diagnostics();
         let camera = Camera2D::new(sim.config.box_size);
+        let camera3d = Camera3D::new(sim.config.box_size);
         let mut ui_state = UiState::new();
         ui_state.push_energy(&diag);
         Self {
@@ -860,8 +901,11 @@ impl App {
             paused: false,
             ui_state,
             camera,
+            camera3d,
             atoms_inst: Vec::new(),
             bonds_inst: Vec::new(),
+            atoms3d_inst: Vec::new(),
+            bonds3d_inst: Vec::new(),
             cursor_pos: [0.0, 0.0],
             panning: false,
             last_pan_pos: [0.0, 0.0],
@@ -873,10 +917,28 @@ impl App {
     }
 
     fn apply_pending_actions(&mut self) {
+        if let Some(new_dim) = self.ui_state.pending_switch_dim.take() {
+            let mut cfg = self.sim.config.clone();
+            cfg.dimension = new_dim;
+            let side = if new_dim == 3 { 24.0 } else { 40.0 };
+            cfg.box_size = [side, side, side];
+            if let Ok(mut new_sim) = Simulation::new(cfg) {
+                self.camera = Camera2D::new(new_sim.config.box_size);
+                self.camera3d = Camera3D::new(new_sim.config.box_size);
+                self.last_diag = new_sim.diagnostics();
+                self.sim = new_sim;
+                self.ui_state.selected_atom = None;
+                self.ui_state.energy_history.clear();
+                self.ui_state.push_energy(&self.last_diag);
+                self.ui_state.status_message =
+                    Some((format!("Switched to {new_dim}D"), Instant::now()));
+            }
+        }
         if let Some(cfg) = self.ui_state.pending_apply_config.take() {
             match Simulation::new(cfg) {
                 Ok(mut new_sim) => {
                     self.camera = Camera2D::new(new_sim.config.box_size);
+                    self.camera3d = Camera3D::new(new_sim.config.box_size);
                     self.last_diag = new_sim.diagnostics();
                     self.sim = new_sim;
                     self.ui_state.selected_atom = None;
@@ -895,7 +957,17 @@ impl App {
         if let Some(preset) = self.ui_state.pending_preset.take() {
             if let Some(cfg) = SimConfig::from_preset(preset) {
                 if let Ok(mut new_sim) = Simulation::new(cfg) {
+                    let keep_dim = self.sim.config.dimension;
+                    if keep_dim == 3 && new_sim.config.dimension != 3 {
+                        let mut c3 = new_sim.config.clone();
+                        c3.dimension = 3;
+                        c3.box_size = [24.0, 24.0, 24.0];
+                        if let Ok(s3) = Simulation::new(c3) {
+                            new_sim = s3;
+                        }
+                    }
                     self.camera = Camera2D::new(new_sim.config.box_size);
+                    self.camera3d = Camera3D::new(new_sim.config.box_size);
                     self.last_diag = new_sim.diagnostics();
                     self.sim = new_sim;
                     self.ui_state.selected_atom = None;
@@ -943,6 +1015,48 @@ impl App {
         let sim_w = (gpu.config.width as f32 - panel_px).max(1.0);
         let sim_h = gpu.config.height as f32;
         if self.cursor_pos[0] > sim_w {
+            return;
+        }
+        if self.sim.config.dimension == 3 {
+            let max_side = self.sim.config.box_size[0]
+                .max(self.sim.config.box_size[1])
+                .max(self.sim.config.box_size[2])
+                .max(1.0);
+            let mut best: Option<(usize, f32, f32)> = None;
+            for (idx, p) in self.sim.particles.iter().enumerate() {
+                let Some((sx, sy, ndc_z)) = self.camera3d.project(
+                    [p.pos.x, p.pos.y, p.pos.z],
+                    sim_w,
+                    sim_h,
+                    self.sim.config.box_size,
+                ) else {
+                    continue;
+                };
+                let dx = sx - self.cursor_pos[0];
+                let dy = sy - self.cursor_pos[1];
+                let dist = (dx * dx + dy * dy).sqrt();
+                let approx_px_r = ((p.radius * 0.95) as f32 / max_side as f32)
+                    * sim_h
+                    * (self.camera3d.zoom as f32)
+                    * 0.95;
+                let hit_r = approx_px_r.max(12.0);
+                if dist <= hit_r {
+                    let take = match best {
+                        None => true,
+                        Some((_, best_d, best_z)) => {
+                            if (ndc_z - best_z).abs() > 0.015 && dist <= hit_r * 0.85 && best_d <= hit_r * 0.85 {
+                                ndc_z < best_z
+                            } else {
+                                dist < best_d
+                            }
+                        }
+                    };
+                    if take {
+                        best = Some((idx, dist, ndc_z));
+                    }
+                }
+            }
+            self.ui_state.selected_atom = best.map(|(idx, _, _)| idx);
             return;
         }
         let world = self.camera.screen_to_world(
@@ -993,10 +1107,31 @@ impl App {
         };
         let sim_w = width.saturating_sub(panel_px).max(1);
 
-        let uniforms = self.camera.uniforms(sim_w as f32, height as f32, self.sim.config.box_size);
-        fill_instances(&self.sim, &self.ui_state, &mut self.atoms_inst, &mut self.bonds_inst);
-        gpu.world
-            .upload(&gpu.device, &gpu.queue, &uniforms, &self.atoms_inst, &self.bonds_inst);
+        let is_3d = self.sim.config.dimension == 3;
+        if is_3d {
+            gpu.world3d.ensure_depth_size(&gpu.device, width, height);
+            let u3 = self
+                .camera3d
+                .uniforms(sim_w as f32, height as f32, self.sim.config.box_size);
+            fill_instances_3d(
+                &self.sim,
+                &self.ui_state,
+                &mut self.atoms3d_inst,
+                &mut self.bonds3d_inst,
+            );
+            gpu.world3d.upload(
+                &gpu.device,
+                &gpu.queue,
+                &u3,
+                &self.atoms3d_inst,
+                &self.bonds3d_inst,
+            );
+        } else {
+            let uniforms = self.camera.uniforms(sim_w as f32, height as f32, self.sim.config.box_size);
+            fill_instances(&self.sim, &self.ui_state, &mut self.atoms_inst, &mut self.bonds_inst);
+            gpu.world
+                .upload(&gpu.device, &gpu.queue, &uniforms, &self.atoms_inst, &self.bonds_inst);
+        }
 
         // Build egui UI
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
@@ -1053,14 +1188,24 @@ impl App {
             let off_view = gpu
                 .offscreen
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            gpu.world.encode(
-                &mut encoder,
-                &off_view,
-                [0, 0, sim_w, height],
-                self.atoms_inst.len() as u32,
-                self.bonds_inst.len() as u32,
-                true,
-            );
+            if is_3d {
+                gpu.world3d.encode(
+                    &mut encoder,
+                    &off_view,
+                    [0, 0, sim_w, height],
+                    self.atoms3d_inst.len() as u32,
+                    self.bonds3d_inst.len() as u32,
+                );
+            } else {
+                gpu.world.encode(
+                    &mut encoder,
+                    &off_view,
+                    [0, 0, sim_w, height],
+                    self.atoms_inst.len() as u32,
+                    self.bonds_inst.len() as u32,
+                    true,
+                );
+            }
             {
                 let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("egui-offscreen"),
@@ -1089,14 +1234,24 @@ impl App {
                 },
             );
         } else {
-            gpu.world.encode(
-                &mut encoder,
-                &target_view,
-                [0, 0, sim_w, height],
-                self.atoms_inst.len() as u32,
-                self.bonds_inst.len() as u32,
-                true,
-            );
+            if is_3d {
+                gpu.world3d.encode(
+                    &mut encoder,
+                    &target_view,
+                    [0, 0, sim_w, height],
+                    self.atoms3d_inst.len() as u32,
+                    self.bonds3d_inst.len() as u32,
+                );
+            } else {
+                gpu.world.encode(
+                    &mut encoder,
+                    &target_view,
+                    [0, 0, sim_w, height],
+                    self.atoms_inst.len() as u32,
+                    self.bonds_inst.len() as u32,
+                    true,
+                );
+            }
             {
                 let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("egui-pass"),
@@ -1231,6 +1386,7 @@ impl ApplicationHandler for App {
         surface.configure(&device, &config);
 
         let world = WorldRenderer::new(&device, format);
+        let world3d = WorldRenderer3D::new(&device, format, config.width, config.height);
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
@@ -1250,6 +1406,7 @@ impl ApplicationHandler for App {
             queue,
             config,
             world,
+            world3d,
             egui_ctx,
             egui_state,
             egui_renderer,
@@ -1290,7 +1447,12 @@ impl ApplicationHandler for App {
             } => {
                 let pos = [x as f32, y as f32];
                 if self.panning {
-                    if let Some(gpu) = self.gpu.as_ref() {
+                    let dx = pos[0] - self.last_pan_pos[0];
+                    let dy = pos[1] - self.last_pan_pos[1];
+                    if self.sim.config.dimension == 3 {
+                        self.camera3d.yaw -= (dx as f64) * 0.007;
+                        self.camera3d.pitch = (self.camera3d.pitch + (dy as f64) * 0.007).clamp(-1.45, 1.45);
+                    } else if let Some(gpu) = self.gpu.as_ref() {
                         let ppp = gpu.window.scale_factor() as f32;
                         let panel_px = if self.ui_state.panel_open {
                             315.0 * ppp
@@ -1300,8 +1462,6 @@ impl ApplicationHandler for App {
                         let sim_w = (gpu.config.width as f32 - panel_px).max(1.0);
                         let sim_h = gpu.config.height as f32;
                         let u = self.camera.uniforms(sim_w, sim_h, self.sim.config.box_size);
-                        let dx = pos[0] - self.last_pan_pos[0];
-                        let dy = pos[1] - self.last_pan_pos[1];
                         self.camera.center[0] -= (dx / sim_w * 2.0 / u.scale[0]) as f64;
                         self.camera.center[1] += (dy / sim_h * 2.0 / u.scale[1]) as f64;
                     }
@@ -1315,7 +1475,11 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::PixelDelta(p) => p.y / 60.0,
                 };
                 let factor = (1.12_f64).powf(y);
-                self.camera.zoom = (self.camera.zoom * factor).clamp(0.4, 8.0);
+                if self.sim.config.dimension == 3 {
+                    self.camera3d.zoom = (self.camera3d.zoom * factor).clamp(0.4, 8.0);
+                } else {
+                    self.camera.zoom = (self.camera.zoom * factor).clamp(0.4, 8.0);
+                }
             }
             WindowEvent::MouseInput { state, button, .. } if !consumed => match button {
                 MouseButton::Left if state == ElementState::Pressed => {
@@ -1403,6 +1567,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut open_combo: Option<String> = None;
     let mut zoom: f64 = 1.0;
     let mut pan: Option<[f64; 2]> = None;
+    let mut orbit: Option<[f64; 2]> = None;
+    let mut dim_override: Option<u8> = None;
     let mut focus_selected = false;
     let mut kick: Option<(usize, f64)> = None;
     let mut thermostat_temp: Option<f64> = None;
@@ -1464,6 +1630,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let v = args.next().ok_or("missing --open-combo sp_a|sp_b")?;
                 open_combo = Some(v);
             }
+            "--dim" => {
+                let d: u8 = args.next().ok_or("missing --dim value (2|3)")?.parse()?;
+                if d != 2 && d != 3 {
+                    return Err("--dim must be 2 or 3".into());
+                }
+                dim_override = Some(d);
+            }
+            "--orbit" => orbit = Some(parse_pair_f64(&args.next().ok_or("missing --orbit YAW,PITCH")?)?),
             "--zoom" => zoom = args.next().ok_or("missing --zoom value")?.parse()?,
             "--pan" => pan = Some(parse_pair_f64(&args.next().ok_or("missing --pan X,Y")?)?),
             "--focus-selected" => focus_selected = true,
@@ -1492,8 +1666,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                      --headless [--steps N] --screenshot out.png [--size WxH]\n                    \
                      [--panel open|closed | --no-ui] [--builder-open] [--forces-open] [--scroll-panel Y]\n                    \
                      [--color species|charge|speed] [--no-bonds] [--plot A,B] [--open-combo sp_a|sp_b]\n                    \
-                     [--select ID|auto] [--inspector-pos X,Y] [--zoom F] [--pan X,Y | --focus-selected]\n                    \
-                     [--kick ID,SPEED]"
+                     [--dim 2|3] [--orbit YAW,PITCH] [--select ID|auto] [--inspector-pos X,Y]\n                    \
+                     [--zoom F] [--pan X,Y | --focus-selected] [--kick ID,SPEED]"
                 );
                 return Ok(());
             }
@@ -1517,12 +1691,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for spec in &species_overrides {
         cfg.apply_species_spec(spec)?;
     }
+    let has_explicit_box = set_overrides
+        .iter()
+        .any(|kv| kv.starts_with("box") || kv.starts_with("box_size"));
+    if let Some(d) = dim_override {
+        cfg.dimension = d;
+        if d == 3 && !has_explicit_box && cfg.box_size[0] >= 36.0 {
+            cfg.box_size = [24.0, 24.0, 24.0];
+        }
+    }
     cfg.validate()?;
     if let Some(path) = &dump_config_path {
         cfg.write_toml_file(path)?;
-    }
-    if cfg.dimension != 2 {
-        return Err("atoms-viewer currently renders 2D simulations (dimension = 2)".into());
     }
 
     let sim = Simulation::new(cfg)?;
@@ -1549,6 +1729,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 open_combo,
                 zoom,
                 pan,
+                orbit,
                 focus_selected,
                 kick,
                 thermostat_temp,
@@ -1573,12 +1754,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.ui_state.show_bonds = show_bonds;
     app.ui_state.selected_atom = resolve_select_target(&app.sim, select_atom.as_ref());
     app.camera.zoom = zoom.clamp(0.4, 10.0);
+    app.camera3d.zoom = zoom.clamp(0.4, 10.0);
+    if let Some([yaw, pitch]) = orbit {
+        app.camera3d.yaw = yaw;
+        app.camera3d.pitch = pitch.clamp(-1.45, 1.45);
+    }
     if let Some(p) = pan {
         app.camera.center = p;
     } else if focus_selected {
         if let Some(idx) = app.ui_state.selected_atom {
             let p = app.sim.particles[idx].pos;
             app.camera.center = [p.x, p.y];
+            app.camera3d.center = [p.x, p.y, p.z];
         }
     }
     event_loop.run_app(&mut app)?;

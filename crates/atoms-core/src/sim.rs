@@ -1273,4 +1273,42 @@ mod tests {
         );
         assert!(drift_oo < 2e-3 && drift_oh < 2e-3);
     }
+
+    #[test]
+    fn cube_3d_chon_conserves_energy_and_momentum_and_matches_brute_force() {
+        let mut cfg = SimConfig::organic_soup();
+        cfg.dimension = 3;
+        cfg.boundary = BoundaryMode::Periodic;
+        cfg.box_size = [20.0, 20.0, 20.0];
+        cfg.dt = 0.0012;
+        cfg.species[0].count = 24;
+        cfg.species[1].count = 12;
+        cfg.species[2].count = 8;
+        cfg.species[3].count = 8;
+
+        // 1. Cell list vs brute force in 3D
+        let mut sim_cell = Simulation::new(cfg.clone()).unwrap();
+        let mut sim_brute = Simulation::new(cfg.clone()).unwrap();
+        sim_cell.use_cell_list = true;
+        sim_brute.use_cell_list = false;
+        sim_cell.step_n(20);
+        sim_brute.step_n(20);
+        for (a, b) in sim_cell.particles.iter().zip(sim_brute.particles.iter()) {
+            assert!((a.pos - b.pos).norm() < 1e-11, "3D pos mismatch");
+            assert!((a.vel - b.vel).norm() < 1e-11, "3D vel mismatch");
+        }
+
+        // 2. Conservation in 3D periodic cube
+        let mut sim = Simulation::new(cfg).unwrap();
+        let mut max_e = 0.0_f64;
+        let mut max_p = 0.0_f64;
+        for _ in 0..2_500 {
+            sim.step();
+            let d = sim.diagnostics();
+            max_e = max_e.max(d.energy_drift_rel.abs());
+            max_p = max_p.max(d.momentum_drift);
+        }
+        assert!(max_e < 3e-3, "3D energy drift too large: {max_e:e}");
+        assert!(max_p < 1e-10, "3D momentum drift too large: {max_p:e}");
+    }
 }

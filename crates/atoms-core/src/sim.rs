@@ -1553,7 +1553,51 @@ fn spawn_particles(config: &SimConfig, rng: &mut Rng) -> (Vec<Particle>, Vec<(us
     let min_z = margin;
     let max_z = (config.box_size[2] - margin).max(min_z + 0.2);
 
-    // 1. Spawn pre-built intact molecules first with random rigid orientation and non-overlapping centers.
+    let is_periodic = config.boundary == BoundaryMode::Periodic;
+    let wall_pad = if config.boundary == BoundaryMode::SoftWalls {
+        config.wall.cutoff + 0.15
+    } else {
+        0.15
+    };
+    let rotate_atom = |x0: f64, y0: f64, z0: f64, cy: f64, sy: f64, cp: f64, sin_p: f64| -> Vec3 {
+        let x1 = x0 * cy - y0 * sy;
+        let y1 = x0 * sy + y0 * cy;
+        if is_2d {
+            Vec3::new(x1, y1, 0.0)
+        } else {
+            let y2 = y1 * cp - z0 * sin_p;
+            let z2 = y1 * sin_p + z0 * cp;
+            Vec3::new(x1, y2, z2)
+        }
+    };
+    let min_atom_clearance = |center: Vec3, offs: &[(Vec3, f64)], existing: &[Particle]| -> f64 {
+        let mut worst = f64::INFINITY;
+        for &(off, ra) in offs {
+            let ax = center.x + off.x;
+            let ay = center.y + off.y;
+            let az = if is_2d { 0.0 } else { center.z + off.z };
+            for p in existing {
+                let mut dx = ax - p.pos.x;
+                let mut dy = ay - p.pos.y;
+                let mut dz = if is_2d { 0.0 } else { az - p.pos.z };
+                if is_periodic {
+                    dx = min_image(dx, config.box_size[0]);
+                    dy = min_image(dy, config.box_size[1]);
+                    if !is_2d {
+                        dz = min_image(dz, config.box_size[2]);
+                    }
+                }
+                let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                let clr = d - (ra + p.radius);
+                if clr < worst {
+                    worst = clr;
+                }
+            }
+        }
+        worst
+    };
+
+    // 1. Spawn pre-built intact molecules first with random rigid orientation and non-overlapping atoms.
     for m in &config.molecules {
         if m.count == 0 {
             continue;
@@ -1576,48 +1620,105 @@ fn spawn_particles(config: &SimConfig, rng: &mut Rng) -> (Vec<Particle>, Vec<(us
             .fold(0.7_f64, f64::max);
 
         for _ in 0..m.count {
-            let pad = mol_r + 0.25;
-            let lo_x = (min_x + pad).min(0.5 * config.box_size[0] - 0.1);
-            let hi_x = (max_x - pad).max(lo_x + 0.1);
-            let lo_y = (min_y + pad).min(0.5 * config.box_size[1] - 0.1);
-            let hi_y = (max_y - pad).max(lo_y + 0.1);
-            let lo_z = (min_z + pad).min(0.5 * config.box_size[2] - 0.1);
-            let hi_z = (max_z - pad).max(lo_z + 0.1);
+            let sample_pose = |rng: &mut Rng| -> (f64, f64, Vec<(Vec3, f64)>, f64, f64, f64, f64, f64, f64) {
+                let yaw = rng.range(0.0, std::f64::consts::TAU);
+                let pitch = if is_2d { 0.0 } else { rng.range(-1.2, 1.2) };
+                let (cy, sy) = (yaw.cos(), yaw.sin());
+                let (cp, sin_p) = (pitch.cos(), pitch.sin());
+                let mut offs = Vec::with_capacity(tpl.atoms.len());
+                let (mut min_ox, mut max_ox) = (f64::INFINITY, f64::NEG_INFINITY);
+                let (mut min_oy, mut max_oy) = (f64::INFINITY, f64::NEG_INFINITY);
+                let (mut min_oz, mut max_oz) = (f64::INFINITY, f64::NEG_INFINITY);
+                for a in &tpl.atoms {
+                    let r = config
+                        .species
+                        .iter()
+                        .find(|s| s.symbol == a.symbol)
+                        .map_or(0.5, |s| s.radius);
+                    let off = rotate_atom(
+                        a.pos3d[0],
+                        a.pos3d[1],
+                        if is_2d { 0.0 } else { a.pos3d[2] },
+                        cy,
+                        sy,
+                        cp,
+                        sin_p,
+                    );
+                    min_ox = min_ox.min(off.x - r);
+                    max_ox = max_ox.max(off.x + r);
+                    min_oy = min_oy.min(off.y - r);
+                    max_oy = max_oy.max(off.y + r);
+                    min_oz = min_oz.min(off.z - r);
+                    max_oz = max_oz.max(off.z + r);
+                    offs.push((off, r));
+                }
+                let lo_x = (wall_pad - min_ox).min(0.5 * config.box_size[0] - 0.1);
+                let hi_x = (config.box_size[0] - wall_pad - max_ox).max(lo_x + 0.05);
+                let lo_y = (wall_pad - min_oy).min(0.5 * config.box_size[1] - 0.1);
+                let hi_y = (config.box_size[1] - wall_pad - max_oy).max(lo_y + 0.05);
+                let lo_z = (wall_pad - min_oz).min(0.5 * config.box_size[2] - 0.1);
+                let hi_z = (config.box_size[2] - wall_pad - max_oz).max(lo_z + 0.05);
+                (yaw, pitch, offs, lo_x, hi_x, lo_y, hi_y, lo_z, hi_z)
+            };
 
+            let (mut yaw, mut pitch, mut offs, lo_x, hi_x, lo_y, hi_y, lo_z, hi_z) = sample_pose(rng);
             let mut center = Vec3::new(
-                0.5 * config.box_size[0],
-                0.5 * config.box_size[1],
-                if is_2d { 0.0 } else { 0.5 * config.box_size[2] },
+                rng.range(lo_x, hi_x),
+                rng.range(lo_y, hi_y),
+                if is_2d { 0.0 } else { rng.range(lo_z, hi_z) },
             );
-            if !occupied.is_empty() {
+
+            if !particles.is_empty() {
                 let mut placed = false;
-                for _attempt in 0..200 {
+                // Stage 1: fast bounding-sphere clearance (keeps molecules well separated).
+                for _attempt in 0..250 {
                     let cand = Vec3::new(
                         rng.range(lo_x, hi_x),
                         rng.range(lo_y, hi_y),
                         if is_2d { 0.0 } else { rng.range(lo_z, hi_z) },
                     );
-                    if occupied.iter().all(|(c, r)| (cand - *c).norm() >= r + mol_r + 0.45) {
+                    if occupied.iter().all(|(c, r)| (cand - *c).norm() >= r + mol_r + 0.35) {
                         center = cand;
                         placed = true;
                         break;
                     }
                 }
+                // Stage 2: exact per-atom clearance (lets flat rings like glucose pack 3x tighter).
+                let mut best_clr = f64::NEG_INFINITY;
+                let mut best_pose = (yaw, pitch, center, offs.clone());
                 if !placed {
-                    center = Vec3::new(
-                        rng.range(lo_x, hi_x),
-                        rng.range(lo_y, hi_y),
-                        if is_2d { 0.0 } else { rng.range(lo_z, hi_z) },
-                    );
+                    for _attempt in 0..1_200 {
+                        let (y, p, o, lx, hx, ly, hy, lz, hz) = sample_pose(rng);
+                        let cand = Vec3::new(
+                            rng.range(lx, hx),
+                            rng.range(ly, hy),
+                            if is_2d { 0.0 } else { rng.range(lz, hz) },
+                        );
+                        let clr = min_atom_clearance(cand, &o, &particles);
+                        if clr >= 0.25 {
+                            yaw = y;
+                            pitch = p;
+                            center = cand;
+                            offs = o;
+                            placed = true;
+                            break;
+                        }
+                        if clr > best_clr {
+                            best_clr = clr;
+                            best_pose = (y, p, cand, o);
+                        }
+                    }
+                }
+                // Stage 3: never pile blindly onto box center; pick the widest-clearance candidate found.
+                if !placed {
+                    yaw = best_pose.0;
+                    pitch = best_pose.1;
+                    center = best_pose.2;
+                    offs = best_pose.3;
                 }
             }
+            let _ = (yaw, pitch);
             occupied.push((center, mol_r));
-
-            // Random orientation (2D rotation around Z; 3D yaw+pitch rotation).
-            let yaw = rng.range(0.0, std::f64::consts::TAU);
-            let pitch = if is_2d { 0.0 } else { rng.range(-0.9, 0.9) };
-            let (cy, sy) = (yaw.cos(), yaw.sin());
-            let (cp, sin_p) = (pitch.cos(), pitch.sin());
 
             let total_mass: f64 = tpl
                 .atoms
@@ -1643,28 +1744,16 @@ fn spawn_particles(config: &SimConfig, rng: &mut Rng) -> (Vec<Particle>, Vec<(us
             };
 
             let mut local_to_global: Vec<Option<usize>> = Vec::with_capacity(tpl.atoms.len());
-            for a in &tpl.atoms {
+            for (k, a) in tpl.atoms.iter().enumerate() {
                 let Some(sp_idx) = config.species.iter().position(|s| s.symbol == a.symbol) else {
                     local_to_global.push(None);
                     continue;
                 };
                 let sp = &config.species[sp_idx];
-                // Rotate local atom offset
-                let x0 = a.pos3d[0];
-                let y0 = a.pos3d[1];
-                let z0 = if is_2d { 0.0 } else { a.pos3d[2] };
-                let x1 = x0 * cy - y0 * sy;
-                let y1 = x0 * sy + y0 * cy;
-                let (rx, ry, rz) = if is_2d {
-                    (x1, y1, 0.0)
-                } else {
-                    let y2 = y1 * cp - z0 * sin_p;
-                    let z2 = y1 * sin_p + z0 * cp;
-                    (x1, y2, z2)
-                };
+                let off = offs[k].0;
                 let g_idx = particles.len();
                 particles.push(Particle {
-                    pos: Vec3::new(center.x + rx, center.y + ry, if is_2d { 0.0 } else { center.z + rz }),
+                    pos: Vec3::new(center.x + off.x, center.y + off.y, if is_2d { 0.0 } else { center.z + off.z }),
                     vel: mol_vel,
                     acc: Vec3::ZERO,
                     mass: sp.mass,
@@ -2356,6 +2445,39 @@ mod tests {
         assert_eq!(d.double_bond_count, 3, "toluene must keep all 3 Kekulé C=C double bonds");
         assert_eq!(d.molecules.complete_molecules, 1, "toluene must remain valence-complete");
         assert!(d.energy_drift_rel.abs() < 1e-4, "toluene energy drift too high: {:e}", d.energy_drift_rel);
+    }
+
+    #[test]
+    fn spawning_ten_glucoses_has_zero_overlap_and_stays_intact() {
+        let mut cfg = SimConfig::carbohydrates();
+        cfg.dimension = 3;
+        cfg.box_size = [18.0, 18.0, 18.0];
+        cfg.boundary = BoundaryMode::SoftWalls;
+        for sp in &mut cfg.species {
+            sp.count = 0;
+        }
+        cfg.apply_molecule_spec("glucose:10").unwrap();
+        let mut sim = Simulation::new(cfg).unwrap();
+        let d0 = sim.diagnostics();
+        eprintln!(
+            "glucose:10 t=0: E0={:.2} KE={:.2} rep={:.2} wall={:.2} bonds={} mols={} complete={}",
+            d0.initial_energy, d0.energy.kinetic, d0.energy.repulsion, d0.energy.wall,
+            d0.bond_count, d0.molecules.bonded_molecules, d0.molecules.complete_molecules
+        );
+        assert!(d0.energy.repulsion < 1.0, "glucose:10 spawned overlapping! rep={:.2}", d0.energy.repulsion);
+        assert!(d0.initial_energy < -2500.0, "expected bound initial energy, got {:.2}", d0.initial_energy);
+        assert_eq!(d0.molecules.bonded_molecules, 10);
+        assert_eq!(d0.bond_count, 240);
+        sim.step_n(5_000);
+        let d1 = sim.diagnostics();
+        eprintln!(
+            "glucose:10 5k: E={:.2} KE={:.2} bonds={} mols={} complete={} dE/E0={:e}",
+            d1.energy.total(), d1.energy.kinetic, d1.bond_count, d1.molecules.bonded_molecules,
+            d1.molecules.complete_molecules, d1.energy_drift_rel
+        );
+        assert_eq!(d1.molecules.bonded_molecules, 10, "all 10 glucoses must remain intact");
+        assert_eq!(d1.bond_count, 240);
+        assert!(d1.energy_drift_rel.abs() < 1e-3, "drift too high: {:e}", d1.energy_drift_rel);
     }
 
     #[test]

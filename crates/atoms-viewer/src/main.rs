@@ -1,3 +1,4 @@
+mod engine_thread;
 mod render3d;
 mod ui;
 
@@ -11,6 +12,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use atoms_core::{BoundaryMode, Diagnostics, MoleculeCensus, SimConfig, Simulation};
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::ScreenDescriptor;
+use engine_thread::{EngineCmd, EngineHandle};
 use render3d::{fill_instances_3d, AtomInstance3D, BondInstance3D, Camera3D, WorldRenderer3D};
 use ui::{build_ui, ColorMode, MoleculeFilter, UiState};
 use wgpu::util::DeviceExt;
@@ -684,6 +686,7 @@ fn render_headless_screenshot(
     }
 
     // Sample energy history & aging molecule history along the run so both are populated!
+    let t_run = Instant::now();
     let samples = 60u64;
     let chunk = (opts.steps / samples).max(1);
     let mut done = 0u64;
@@ -697,6 +700,10 @@ fn render_headless_screenshot(
         let d = sim.diagnostics();
         ui_state.push_energy(&d);
         ui_state.mol_history.update(&d.molecules, d.step);
+    }
+    let elapsed_s = t_run.elapsed().as_secs_f64();
+    if opts.steps > 0 && elapsed_s > 1e-4 {
+        ui_state.engine_steps_per_sec = opts.steps as f64 / elapsed_s;
     }
 
     if let Some((id, dv)) = opts.kick {
@@ -931,8 +938,13 @@ struct GpuState {
 }
 
 struct App {
+    /// Local read-only display mirror updated exclusively from background engine snapshots
+    /// (except when the user drags a live slider, which immediately syncs back via `EngineCmd`).
     sim: Simulation,
+    engine: EngineHandle,
     paused: bool,
+    last_sent_paused: bool,
+    last_sent_steps_per_snap: u64,
     ui_state: UiState,
     camera: Camera2D,
     camera3d: Camera3D,
@@ -951,16 +963,25 @@ struct App {
 }
 
 impl App {
-    fn new(mut sim: Simulation) -> Self {
+    fn new(mut sim: Simulation, initial_steps_per_snap: u64) -> Self {
         let diag = sim.diagnostics();
         let camera = Camera2D::new(sim.config.box_size);
         let camera3d = Camera3D::new(sim.config.box_size);
         let mut ui_state = UiState::new();
+        ui_state.steps_per_frame = initial_steps_per_snap.max(1);
         ui_state.push_energy(&diag);
         ui_state.mol_history.update(&diag.molecules, diag.step);
+
+        // Clone an independent initial simulation for the background worker thread!
+        let bg_sim = Simulation::new(sim.config.clone()).expect("spawn bg sim");
+        let engine = EngineHandle::spawn(bg_sim, ui_state.steps_per_frame);
+
         Self {
             sim,
+            engine,
             paused: false,
+            last_sent_paused: false,
+            last_sent_steps_per_snap: ui_state.steps_per_frame,
             ui_state,
             camera,
             camera3d,
@@ -985,37 +1006,37 @@ impl App {
             cfg.dimension = new_dim;
             let side = if new_dim == 3 { 24.0 } else { 40.0 };
             cfg.box_size = [side, side, side];
-            if let Ok(mut new_sim) = Simulation::new(cfg) {
-                self.camera = Camera2D::new(new_sim.config.box_size);
-                self.camera3d = Camera3D::new(new_sim.config.box_size);
-                self.last_diag = new_sim.diagnostics();
-                self.sim = new_sim;
-                self.ui_state.selected_atom = None;
-                self.ui_state.highlighted_formula = None;
-                self.ui_state.energy_history.clear();
-                self.ui_state.mol_history.clear();
-                self.ui_state.push_energy(&self.last_diag);
-                self.ui_state.mol_history.update(&self.last_diag.molecules, self.last_diag.step);
-                self.ui_state.status_message =
-                    Some((format!("Switched to {new_dim}D"), Instant::now()));
-            }
+            self.camera = Camera2D::new(cfg.box_size);
+            self.camera3d = Camera3D::new(cfg.box_size);
+            self.ui_state.selected_atom = None;
+            self.ui_state.highlighted_formula = None;
+            self.ui_state.energy_history.clear();
+            self.ui_state.mol_history.clear();
+            self.sim.config = cfg.clone();
+            let gen = self.engine.next_gen();
+            self.engine.send(EngineCmd::SetConfig {
+                config: cfg,
+                gen,
+                status: Some(format!("Switched to {new_dim}D")),
+            });
         }
         if let Some(cfg) = self.ui_state.pending_apply_config.take() {
-            match Simulation::new(cfg) {
-                Ok(mut new_sim) => {
-                    self.camera = Camera2D::new(new_sim.config.box_size);
-                    self.camera3d = Camera3D::new(new_sim.config.box_size);
-                    self.last_diag = new_sim.diagnostics();
-                    self.sim = new_sim;
+            match cfg.validate() {
+                Ok(()) => {
+                    self.camera = Camera2D::new(cfg.box_size);
+                    self.camera3d = Camera3D::new(cfg.box_size);
                     self.ui_state.selected_atom = None;
                     self.ui_state.highlighted_formula = None;
                     self.ui_state.energy_history.clear();
                     self.ui_state.mol_history.clear();
-                    self.ui_state.push_energy(&self.last_diag);
-                    self.ui_state.mol_history.update(&self.last_diag.molecules, self.last_diag.step);
-                    self.ui_state.clamp_species(self.sim.config.species.len());
-                    self.ui_state.status_message =
-                        Some(("Applied custom mixture!".into(), Instant::now()));
+                    self.ui_state.clamp_species(cfg.species.len());
+                    self.sim.config = cfg.clone();
+                    let gen = self.engine.next_gen();
+                    self.engine.send(EngineCmd::SetConfig {
+                        config: cfg,
+                        gen,
+                        status: Some("Applied custom mixture!".into()),
+                    });
                 }
                 Err(e) => {
                     self.ui_state.status_message =
@@ -1024,57 +1045,104 @@ impl App {
             }
         }
         if let Some(preset) = self.ui_state.pending_preset.take() {
-            if let Some(cfg) = SimConfig::from_preset(preset) {
-                if let Ok(mut new_sim) = Simulation::new(cfg) {
-                    let keep_dim = self.sim.config.dimension;
-                    if keep_dim == 3 && new_sim.config.dimension != 3 {
-                        let mut c3 = new_sim.config.clone();
-                        c3.dimension = 3;
-                        c3.box_size = [24.0, 24.0, 24.0];
-                        if let Ok(s3) = Simulation::new(c3) {
-                            new_sim = s3;
-                        }
-                    }
-                    self.camera = Camera2D::new(new_sim.config.box_size);
-                    self.camera3d = Camera3D::new(new_sim.config.box_size);
-                    self.last_diag = new_sim.diagnostics();
-                    self.sim = new_sim;
-                    self.ui_state.selected_atom = None;
-                    self.ui_state.highlighted_formula = None;
-                    self.ui_state.energy_history.clear();
-                    self.ui_state.mol_history.clear();
-                    self.ui_state.push_energy(&self.last_diag);
-                    self.ui_state.mol_history.update(&self.last_diag.molecules, self.last_diag.step);
-                    self.ui_state.clamp_species(self.sim.config.species.len());
+            if let Some(mut cfg) = SimConfig::from_preset(preset) {
+                if self.sim.config.dimension == 3 && cfg.dimension != 3 {
+                    cfg.dimension = 3;
+                    cfg.box_size = [24.0, 24.0, 24.0];
                 }
+                self.camera = Camera2D::new(cfg.box_size);
+                self.camera3d = Camera3D::new(cfg.box_size);
+                self.ui_state.selected_atom = None;
+                self.ui_state.highlighted_formula = None;
+                self.ui_state.energy_history.clear();
+                self.ui_state.mol_history.clear();
+                self.ui_state.clamp_species(cfg.species.len());
+                self.sim.config = cfg.clone();
+                let gen = self.engine.next_gen();
+                self.engine.send(EngineCmd::SetConfig {
+                    config: cfg,
+                    gen,
+                    status: None,
+                });
             }
         }
         if self.ui_state.pending_reset {
             self.ui_state.pending_reset = false;
-            self.sim.reset();
-            self.last_diag = self.sim.diagnostics();
             self.ui_state.highlighted_formula = None;
             self.ui_state.energy_history.clear();
             self.ui_state.mol_history.clear();
-            self.ui_state.push_energy(&self.last_diag);
-            self.ui_state.mol_history.update(&self.last_diag.molecules, self.last_diag.step);
+            let gen = self.engine.next_gen();
+            self.engine.send(EngineCmd::Reset { gen });
         }
         if self.ui_state.pending_step_once {
             self.ui_state.pending_step_once = false;
-            self.sim.step();
-            self.last_diag = self.sim.diagnostics();
-            self.ui_state.push_energy(&self.last_diag);
+            self.paused = true;
+            self.last_sent_paused = true;
+            let gen = self.engine.next_gen();
+            self.engine.send(EngineCmd::StepOnce { gen });
         }
         if let Some((idx, dv)) = self.ui_state.pending_kick.take() {
-            self.sim.kick_particle(idx, dv);
-            self.last_diag = self.sim.diagnostics();
-            self.ui_state.status_message = Some((format!("Kicked atom #{idx} (+{dv:.1})"), Instant::now()));
+            let gen = self.engine.next_gen();
+            self.engine.send(EngineCmd::KickParticle {
+                index: idx,
+                delta_speed: dv,
+                gen,
+            });
         }
         if let Some(factor) = self.ui_state.pending_scale_vel.take() {
-            self.sim.scale_velocities(factor);
-            self.last_diag = self.sim.diagnostics();
-            let pct = ((factor * factor - 1.0) * 100.0).round();
-            self.ui_state.status_message = Some((format!("Heat adjusted ({pct:+.0}% KE, E0 reset)"), Instant::now()));
+            let gen = self.engine.next_gen();
+            self.engine.send(EngineCmd::ScaleVelocities { factor, gen });
+        }
+        if self.ui_state.pending_live_sync {
+            self.ui_state.pending_live_sync = false;
+            let gen = self.engine.next_gen();
+            self.engine.send(EngineCmd::SyncLive {
+                dt: self.sim.config.dt,
+                forces: self.sim.config.forces.clone(),
+                thermostat_temp: self.sim.thermostat_temp,
+                gen,
+            });
+        }
+        if self.paused != self.last_sent_paused {
+            self.last_sent_paused = self.paused;
+            self.engine.send(EngineCmd::SetPaused(self.paused));
+        }
+        if self.ui_state.steps_per_frame != self.last_sent_steps_per_snap {
+            self.last_sent_steps_per_snap = self.ui_state.steps_per_frame;
+            self.engine
+                .send(EngineCmd::SetStepsPerSnap(self.ui_state.steps_per_frame));
+        }
+    }
+
+    fn pull_latest_snapshot(&mut self) {
+        if let Some(snap) = self.engine.take_latest() {
+            let is_fresh_cfg = snap.gen >= self.engine.sent_gen;
+            if snap.clear_history {
+                self.ui_state.energy_history.clear();
+                self.ui_state.mol_history.clear();
+            }
+            if is_fresh_cfg {
+                self.sim.config = snap.config;
+                self.sim.thermostat_temp = snap.thermostat_temp;
+                self.ui_state.clamp_species(self.sim.config.species.len());
+            }
+            self.sim.particles = snap.particles;
+            self.sim.bonds = snap.bonds;
+            self.sim.step_count = snap.step_count;
+            self.sim.time = snap.time;
+            self.sim.energy = snap.diag.energy;
+            self.last_diag = snap.diag;
+            self.ui_state.engine_steps_per_sec = snap.steps_per_sec;
+            self.ui_state
+                .mol_history
+                .update(&self.last_diag.molecules, self.last_diag.step);
+            if self.last_sample_time.elapsed().as_millis() >= 100 || snap.clear_history {
+                self.ui_state.push_energy(&self.last_diag);
+                self.last_sample_time = Instant::now();
+            }
+            if let Some(msg) = snap.status_msg {
+                self.ui_state.status_message = Some((msg, Instant::now()));
+            }
         }
     }
 
@@ -1152,23 +1220,7 @@ impl App {
 
     fn render(&mut self) {
         self.apply_pending_actions();
-
-        if !self.paused {
-            self.sim.step_n(self.ui_state.steps_per_frame);
-            self.last_diag = self.sim.diagnostics();
-            self.ui_state
-                .mol_history
-                .update(&self.last_diag.molecules, self.last_diag.step);
-            if self.last_sample_time.elapsed().as_millis() >= 100 {
-                self.ui_state.push_energy(&self.last_diag);
-                self.last_sample_time = Instant::now();
-            }
-        } else {
-            self.last_diag = self.sim.diagnostics();
-            self.ui_state
-                .mol_history
-                .update(&self.last_diag.molecules, self.last_diag.step);
-        }
+        self.pull_latest_snapshot();
 
         let Some(gpu) = self.gpu.as_mut() else {
             return;
@@ -1526,6 +1578,7 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => {
                 self.exiting = true;
                 event_loop.set_control_flow(ControlFlow::Wait);
+                self.engine.shutdown();
                 self.gpu = None;
                 event_loop.exit();
             }
@@ -1600,6 +1653,7 @@ impl ApplicationHandler for App {
                 KeyCode::Escape => {
                     self.exiting = true;
                     event_loop.set_control_flow(ControlFlow::Wait);
+                    self.engine.shutdown();
                     self.gpu = None;
                     event_loop.exit();
                 }
@@ -1672,7 +1726,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut focus_selected = false;
     let mut kick: Option<(usize, f64)> = None;
     let mut thermostat_temp: Option<f64> = None;
-    let mut steps_per_frame: u64 = 4;
+    let mut steps_per_frame: u64 = 25;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1861,9 +1915,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App::new(sim);
-    app.sim.thermostat_temp = thermostat_temp;
-    app.ui_state.steps_per_frame = steps_per_frame.max(1);
+    let mut app = App::new(sim, steps_per_frame.max(1));
+    if thermostat_temp.is_some() {
+        app.sim.thermostat_temp = thermostat_temp;
+        let gen = app.engine.next_gen();
+        app.engine.send(EngineCmd::SyncLive {
+            dt: app.sim.config.dt,
+            forces: app.sim.config.forces.clone(),
+            thermostat_temp,
+            gen,
+        });
+    }
     app.ui_state.panel_open = panel_open;
     app.ui_state.show_mol_strip = show_mol_strip;
     app.ui_state.mol_filter = mol_filter;

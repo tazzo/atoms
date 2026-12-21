@@ -47,6 +47,8 @@ pub struct UiState {
     pub plot_species_b: usize,
     pub open_combo: Option<String>,
     pub steps_per_frame: u64,
+    pub engine_steps_per_sec: f64,
+    pub pending_live_sync: bool,
     pub energy_history: VecDeque<EnergySample>,
     pub pending_preset: Option<&'static str>,
     pub pending_apply_config: Option<SimConfig>,
@@ -80,7 +82,9 @@ impl UiState {
             plot_species_a: 0,
             plot_species_b: 1,
             open_combo: None,
-            steps_per_frame: 4,
+            steps_per_frame: 25,
+            engine_steps_per_sec: 0.0,
+            pending_live_sync: false,
             energy_history: VecDeque::with_capacity(240),
             pending_preset: None,
             pending_apply_config: None,
@@ -195,9 +199,26 @@ pub fn build_ui(
                     });
 
                     ui.horizontal(|ui| {
-                        ui.label("Steps/frame:");
-                        ui.add(egui::Slider::new(&mut ui_state.steps_per_frame, 1..=25));
+                        ui.label("Steps/snap:");
+                        ui.add(
+                            egui::Slider::new(&mut ui_state.steps_per_frame, 1..=1000)
+                                .logarithmic(true),
+                        )
+                        .on_hover_text(
+                            "Physics steps per snapshot on the background engine thread (1..=1000). Rendering never blocks the engine.",
+                        );
                     });
+                    if ui_state.engine_steps_per_sec > 0.0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Engine: {:>7.0} steps/s  (step {})",
+                                ui_state.engine_steps_per_sec, diag.step
+                            ))
+                            .monospace()
+                            .small()
+                            .color(Color32::from_rgb(130, 195, 240)),
+                        );
+                    }
 
                     if ui
                         .add(
@@ -207,7 +228,7 @@ pub fn build_ui(
                         )
                         .changed()
                     {
-                        sim.apply_live_config();
+                        ui_state.pending_live_sync = true;
                     }
 
                     // Presets
@@ -267,13 +288,13 @@ pub fn build_ui(
                         let mut use_bath = sim.thermostat_temp.is_some();
                         if ui.checkbox(&mut use_bath, "Bath").on_hover_text("Optional external thermostat (OFF = pure NVE)").changed() {
                             sim.thermostat_temp = if use_bath { Some(0.45) } else { None };
-                            if !use_bath {
-                                sim.rebaseline();
-                            }
+                            ui_state.pending_live_sync = true;
                         }
                     });
                     if let Some(target_t) = sim.thermostat_temp.as_mut() {
-                        ui.add(egui::Slider::new(target_t, 0.05..=3.0).text("Target T"));
+                        if ui.add(egui::Slider::new(target_t, 0.05..=3.0).text("Target T")).changed() {
+                            ui_state.pending_live_sync = true;
+                        }
                     }
 
                     if let Some((msg, when)) = &ui_state.status_message {
@@ -446,7 +467,7 @@ pub fn build_ui(
                             .changed();
 
                         if changed {
-                            sim.apply_live_config();
+                            ui_state.pending_live_sync = true;
                         }
                     });
                     // Clear one-shot forced open so interactive clicks can toggle it afterward.

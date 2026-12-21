@@ -91,11 +91,11 @@ fn default_polarity_boost() -> f64 {
 }
 
 fn default_en_repulsion() -> f64 {
-    6.5
+    7.5
 }
 
 fn default_valence_softness() -> f64 {
-    0.055
+    0.045
 }
 
 fn default_enable_snap() -> bool {
@@ -103,11 +103,11 @@ fn default_enable_snap() -> bool {
 }
 
 fn default_snap_damping() -> f64 {
-    0.85
+    0.94
 }
 
 fn default_bond_lock_mult() -> f64 {
-    1.8
+    2.0
 }
 
 impl Default for ForceConfig {
@@ -116,11 +116,11 @@ impl Default for ForceConfig {
             enable_bonds: true,
             enable_electrostatics: true,
             repulsion_epsilon: 30.0,
-            bond_depth: 8.0,
+            bond_depth: 9.0,
             polarity_boost: default_polarity_boost(),
             en_repulsion: default_en_repulsion(),
-            bond_outer: 0.42,
-            valence_stiffness: 34.0,
+            bond_outer: 0.50,
+            valence_stiffness: 38.0,
             valence_softness: default_valence_softness(),
             enable_snap: default_enable_snap(),
             snap_damping: default_snap_damping(),
@@ -174,13 +174,14 @@ impl Default for SimConfig {
 
 impl SimConfig {
     /// Default three-species carbohydrate / organic sandbox (CHO: H=1, C=12, O=16 — no Nitrogen).
+    /// Balanced H-rich stoichiometry favors complete saturated molecules (H2O, CH4, CH3OH, H2, C2H6).
     pub fn carbohydrates() -> Self {
         Self {
             dimension: 2,
             seed: 42,
-            box_size: [40.0, 40.0, 40.0],
-            dt: 0.0012,
-            initial_speed: 1.0,
+            box_size: [32.0, 32.0, 32.0],
+            dt: 0.0011,
+            initial_speed: 0.85,
             boundary: BoundaryMode::SoftWalls,
             wall: WallConfig {
                 epsilon: 24.0,
@@ -196,7 +197,7 @@ impl SimConfig {
                     max_valence: 1.0,
                     electronegativity: 0.20,
                     color: [0.94, 0.96, 0.98],
-                    count: 100,
+                    count: 120,
                 },
                 SpeciesConfig {
                     symbol: "C".into(),
@@ -206,7 +207,7 @@ impl SimConfig {
                     max_valence: 4.0,
                     electronegativity: 0.50,
                     color: [0.16, 0.82, 0.48],
-                    count: 40,
+                    count: 25,
                 },
                 SpeciesConfig {
                     symbol: "O".into(),
@@ -216,7 +217,7 @@ impl SimConfig {
                     max_valence: 2.0,
                     electronegativity: 0.85,
                     color: [0.98, 0.22, 0.26],
-                    count: 40,
+                    count: 35,
                 },
             ],
         }

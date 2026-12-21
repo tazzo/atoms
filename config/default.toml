@@ -3,9 +3,9 @@
 
 dimension = 2
 seed = 42
-box_size = [40.0, 40.0, 40.0]
-dt = 0.0012
-initial_speed = 1.0
+box_size = [32.0, 32.0, 32.0]
+dt = 0.0011
+initial_speed = 0.85
 boundary = "soft_walls"
 
 [wall]
@@ -16,15 +16,15 @@ cutoff = 1.1
 enable_bonds = true
 enable_electrostatics = true
 repulsion_epsilon = 30.0
-bond_depth = 8.0
+bond_depth = 9.0
 polarity_boost = 0.85
-en_repulsion = 6.5
-bond_outer = 0.42
-valence_stiffness = 34.0
-valence_softness = 0.055
+en_repulsion = 7.5
+bond_outer = 0.50
+valence_stiffness = 38.0
+valence_softness = 0.045
 enable_snap = true
-snap_damping = 0.85
-bond_lock_mult = 1.8
+snap_damping = 0.94
+bond_lock_mult = 2.0
 elec_strength = 3.0
 charge_transfer = 0.55
 elec_softening = 0.65
@@ -38,7 +38,7 @@ radius = 0.25
 max_valence = 1.0
 electronegativity = 0.20
 color = [0.94, 0.96, 0.98]
-count = 100
+count = 120
 
 [[species]]
 symbol = "C"
@@ -48,7 +48,7 @@ radius = 0.57
 max_valence = 4.0
 electronegativity = 0.50
 color = [0.16, 0.82, 0.48]
-count = 40
+count = 25
 
 [[species]]
 symbol = "O"
@@ -58,4 +58,4 @@ radius = 0.63
 max_valence = 2.0
 electronegativity = 0.85
 color = [0.98, 0.22, 0.26]
-count = 40
+count = 35

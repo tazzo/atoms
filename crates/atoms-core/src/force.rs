@@ -164,7 +164,11 @@ pub fn valence_barrier(coord: f64, max_valence: f64, k_val: f64, softness: f64) 
         return (0.0, 0.0);
     }
     let w = softness.max(0.01);
-    let x = coord - max_valence;
+    // Offset the ramp slightly past exact `max_valence` so a perfectly saturated
+    // molecule (e.g. H2O at C_O=2.0, CH4 at C_C=4.0) does NOT suffer half-slope
+    // self-repulsion pushing its last bond back open, while any extra intruder
+    // (C > max_valence + 0.12) immediately hits the full exclusive wall.
+    let x = coord - (max_valence + 0.12);
     let u = x / w;
     let (sp_e, sp_d) = if u > 24.0 {
         (x, 1.0)
@@ -174,7 +178,7 @@ pub fn valence_barrier(coord: f64, max_valence: f64, k_val: f64, softness: f64) 
         let eu = u.exp();
         (w * (1.0 + eu).ln(), 1.0 / (1.0 + (-u).exp()))
     };
-    // Add a smooth quadratic reinforcement above max_valence so 3-body pileups cannot overwhelm the wall.
+    // Add a smooth quadratic reinforcement above the offset so 3-body pileups cannot overwhelm the wall.
     let over = x.max(0.0);
     let energy = k_val * (sp_e + 1.5 * over * over);
     let deriv = k_val * (sp_d + 3.0 * over);

@@ -1004,7 +1004,7 @@ impl App {
         if let Some(new_dim) = self.ui_state.pending_switch_dim.take() {
             let mut cfg = self.sim.config.clone();
             cfg.dimension = new_dim;
-            let side = if new_dim == 3 { 24.0 } else { 40.0 };
+            let side = if new_dim == 3 { 18.0 } else { 32.0 };
             cfg.box_size = [side, side, side];
             self.camera = Camera2D::new(cfg.box_size);
             self.camera3d = Camera3D::new(cfg.box_size);
@@ -1048,7 +1048,7 @@ impl App {
             if let Some(mut cfg) = SimConfig::from_preset(preset) {
                 if self.sim.config.dimension == 3 && cfg.dimension != 3 {
                     cfg.dimension = 3;
-                    cfg.box_size = [24.0, 24.0, 24.0];
+                    cfg.box_size = [18.0, 18.0, 18.0];
                 }
                 self.camera = Camera2D::new(cfg.box_size);
                 self.camera3d = Camera3D::new(cfg.box_size);
@@ -1869,8 +1869,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .any(|kv| kv.starts_with("box") || kv.starts_with("box_size"));
     if let Some(d) = dim_override {
         cfg.dimension = d;
-        if d == 3 && !has_explicit_box && cfg.box_size[0] >= 36.0 {
-            cfg.box_size = [24.0, 24.0, 24.0];
+        if d == 3 && !has_explicit_box && cfg.box_size[0] >= 30.0 {
+            cfg.box_size = [18.0, 18.0, 18.0];
         }
     }
     cfg.validate()?;

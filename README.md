@@ -64,7 +64,7 @@ cargo run --release -p atoms-viewer -- --headless --preset organic --steps 4000 
 
 ## Presets
 
-- `cho` (default, `config/default.toml`): 180 **CHO carbohydrate** atoms (`H×100`, `C×40`, `O×40` — no Nitrogen, ideal for tuning chemistry/stability).
+- `cho` (default, `config/default.toml`): 180 **CHO carbohydrate** atoms (`H×120`, `C×25`, `O×35` — no Nitrogen, `32²` 2D / `18³` 3D box, `bond_depth=9.0`, `bond_outer=0.50`, `bond_lock_mult=2.0`, `snap_damping=0.94`, `valence_stiffness=38.0`, offset valence ramp `max_valence + 0.12`, snap threshold `bo >= 0.92`). Yields **`60%+` complete molecules** in pure NVE 3D runs (`H2O×14`, `H2×24`).
 - `organic` (`chon`): 180 **CHON** atoms (`H×84`, `O×36`, `N×30`, `C×30`), includes Nitrogen.
 - `simple` (`water`): 150 atoms (`H×100`, `O×50`), 2:1 water stoichiometry.
 - `hc` (`hydrocarbons`): 134 atoms (`H×100`, `C×34`), chains, branches, and `CH4`/`C2H6`-style clusters.

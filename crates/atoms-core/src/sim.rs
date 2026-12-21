@@ -324,7 +324,7 @@ impl Simulation {
                 b.stored_energy = self.locked_bonds.get(&key).copied().unwrap_or(0.0);
                 continue;
             }
-            if b.order < 0.80 {
+            if b.order < 0.92 {
                 continue;
             }
 
@@ -1384,11 +1384,22 @@ mod tests {
             sim
         };
 
-        // 1. Medium kick breaks a symmetric (1.0x) bond, but stays trapped behind a 2.0x exit barrier!
+        // Helper to set an exact outward center-of-mass relative speed (independent of vibrational phase).
+        let set_outward = |s: &mut Simulation, v_sep: f64| {
+            let n = s.particles[0].pos - s.particles[1].pos;
+            let dir = n * (1.0 / n.norm());
+            let m0 = s.particles[0].mass;
+            let m1 = s.particles[1].mass;
+            s.particles[0].vel = dir * (v_sep * m1 / (m0 + m1));
+            s.particles[1].vel = dir * (-v_sep * m0 / (m0 + m1));
+            s.rebaseline();
+        };
+
+        // 1. Medium outward speed (KE ≈ 18.1): breaks symmetric 1.0x well (14.0), trapped by 2.0x well (27.9)!
         let mut sym = make_sim(1.0);
         sym.step_n(1_500);
         assert_eq!(sym.diagnostics().locked_bond_count, 1);
-        sym.kick_particle(0, -5.8);
+        set_outward(&mut sym, 6.2);
         sym.step_n(1_500);
         let sym_after = sym.diagnostics();
 
@@ -1401,7 +1412,7 @@ mod tests {
             "latch capture energy jump: {:e}",
             locked_asym.energy_drift_rel
         );
-        asym.kick_particle(0, -5.8);
+        set_outward(&mut asym, 6.2);
         asym.step_n(1_500);
         let asym_mid = asym.diagnostics();
 
@@ -1417,11 +1428,8 @@ mod tests {
         assert!(asym_mid.energy_drift_rel.abs() < 2e-3);
         assert!(asym_mid.momentum_drift < 1e-11);
 
-        // 2. Strong outward kick clears the 2.0x barrier and releases ALL remaining stored energy cleanly!
-        let n_out = asym.particles[0].pos - asym.particles[1].pos;
-        let dir = n_out * (1.0 / n_out.norm());
-        asym.particles[0].vel += dir * 9.5;
-        asym.rebaseline();
+        // 2. Strong outward speed (KE ≈ 38.1 > 27.9): clears the 2.0x barrier and releases ALL stored energy!
+        set_outward(&mut asym, 9.0);
         asym.step_n(1_500);
         let asym_after = asym.diagnostics();
         assert_eq!(asym_after.locked_bond_count, 0, "strong kick must break 2x barrier");

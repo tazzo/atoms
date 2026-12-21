@@ -346,6 +346,14 @@ pub fn build_ui(
                             .add(egui::Slider::new(&mut sim.config.forces.bond_depth, 0.0..=14.0).text("Bond depth D"))
                             .changed();
                         changed |= ui
+                            .add(egui::Slider::new(&mut sim.config.forces.polarity_boost, 0.0..=2.0).text("Polarity boost"))
+                            .on_hover_text("Strengthens polar bonds like O-H, N-H, C-O")
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut sim.config.forces.en_repulsion, 0.0..=10.0).text("EN-EN weaken"))
+                            .on_hover_text("Weakens O-O / N-O bonds so water wins over peroxide chains")
+                            .changed();
+                        changed |= ui
                             .add(egui::Slider::new(&mut sim.config.forces.snap_damping, 0.0..=1.0).text("Snap damping"))
                             .on_hover_text("Fraction of radial collision speed stored inside the bond on capture")
                             .changed();

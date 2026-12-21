@@ -25,18 +25,23 @@ pub fn pair_sigma(a: &SpeciesConfig, b: &SpeciesConfig) -> f64 {
     a.radius + b.radius
 }
 
-/// Pair covalent well depth D_ij.
+/// Pair covalent well depth D_ij (Pauling-inspired polarity + lone-pair weakening).
 ///
-/// Even identical electronegative atoms (e.g. O-O) get a real stabilizing well
-/// (`bond_depth`), while polar pairs receive a mild extra stabilization proportional
-/// to their electronegativity difference.
+/// - Polar bonds (e.g. O-H, N-H, C-O) are significantly stronger via `polarity_boost * |chi_i - chi_j|`.
+/// - Bonds between two strongly electronegative atoms (chi > 0.55, e.g. O-O peroxides)
+///   are weakened via `en_repulsion`, so O pairs stay weaker than O-H (favoring H2O over
+///   long -O-O-O- chains) while still allowing O2 pairs when isolated.
 #[inline]
 pub fn pair_well_depth(forces: &ForceConfig, a: &SpeciesConfig, b: &SpeciesConfig) -> f64 {
     if !forces.enable_bonds {
         return 0.0;
     }
     let chi_diff = (a.electronegativity - b.electronegativity).abs();
-    forces.bond_depth * (1.0 + 0.45 * chi_diff)
+    let polar_factor = 1.0 + forces.polarity_boost * chi_diff;
+    let ex_a = (a.electronegativity - 0.55).max(0.0);
+    let ex_b = (b.electronegativity - 0.55).max(0.0);
+    let en_factor = (1.0 - forces.en_repulsion * ex_a * ex_b).clamp(0.30, 1.0);
+    forces.bond_depth * polar_factor * en_factor
 }
 
 /// Pair bond-order outer cutoff r_b = sigma_ij + bond_outer.

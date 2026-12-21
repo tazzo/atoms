@@ -49,6 +49,12 @@ pub struct ForceConfig {
     pub repulsion_epsilon: f64,
     /// Base covalent well depth D_e (energy stored per full bond).
     pub bond_depth: f64,
+    /// Extra bond stabilization per unit electronegativity difference (Pauling-like polarity boost).
+    #[serde(default = "default_polarity_boost")]
+    pub polarity_boost: f64,
+    /// Weakening factor when BOTH atoms are strongly electronegative (chi > 0.55), e.g. O-O peroxides.
+    #[serde(default = "default_en_repulsion")]
+    pub en_repulsion: f64,
     /// Extra distance beyond (r_i + r_j) where bond order decays smoothly to 0.
     pub bond_outer: f64,
     /// Over-coordination penalty stiffness k_val (limits bonds to max_valence).
@@ -74,8 +80,16 @@ pub struct ForceConfig {
     pub elec_cutoff: f64,
 }
 
+fn default_polarity_boost() -> f64 {
+    0.85
+}
+
+fn default_en_repulsion() -> f64 {
+    6.5
+}
+
 fn default_valence_softness() -> f64 {
-    0.06
+    0.055
 }
 
 fn default_enable_snap() -> bool {
@@ -93,8 +107,10 @@ impl Default for ForceConfig {
             enable_electrostatics: true,
             repulsion_epsilon: 30.0,
             bond_depth: 8.0,
-            bond_outer: 0.85,
-            valence_stiffness: 28.0,
+            polarity_boost: default_polarity_boost(),
+            en_repulsion: default_en_repulsion(),
+            bond_outer: 0.72,
+            valence_stiffness: 34.0,
             valence_softness: default_valence_softness(),
             enable_snap: default_enable_snap(),
             snap_damping: default_snap_damping(),
@@ -175,33 +191,36 @@ impl SimConfig {
         }
     }
 
-    /// Two-species bonding sandbox (H-like 1-bond + O-like 2-bond).
+    /// Two-species water chemistry sandbox (2:1 H-like 1-bond + O-like 2-bond).
     pub fn simple_bonding() -> Self {
         Self {
             dimension: 2,
             seed: 7,
-            box_size: [30.0, 30.0, 30.0],
-            dt: 0.004,
-            initial_speed: 1.5,
+            box_size: [32.0, 32.0, 32.0],
+            dt: 0.0016,
+            initial_speed: 0.75,
             boundary: BoundaryMode::SoftWalls,
-            wall: WallConfig::default(),
+            wall: WallConfig {
+                epsilon: 24.0,
+                cutoff: 1.1,
+            },
             forces: ForceConfig::default(),
             species: vec![
                 SpeciesConfig {
                     symbol: "H".into(),
-                    name: "Donor (1-bond)".into(),
+                    name: "Hydrogen (1-bond)".into(),
                     mass: 1.0,
-                    radius: 0.38,
+                    radius: 0.36,
                     max_valence: 1.0,
-                    electronegativity: 0.2,
+                    electronegativity: 0.20,
                     color: [0.68, 0.88, 0.98],
-                    count: 90,
+                    count: 100,
                 },
                 SpeciesConfig {
                     symbol: "O".into(),
-                    name: "Acceptor (2-bond)".into(),
+                    name: "Oxygen (2-bond)".into(),
                     mass: 2.4,
-                    radius: 0.46,
+                    radius: 0.45,
                     max_valence: 2.0,
                     electronegativity: 0.85,
                     color: [0.95, 0.38, 0.34],
@@ -217,28 +236,14 @@ impl SimConfig {
             dimension: 2,
             seed: 42,
             box_size: [36.0, 36.0, 36.0],
-            dt: 0.0018,
-            initial_speed: 0.85,
+            dt: 0.0016,
+            initial_speed: 0.80,
             boundary: BoundaryMode::SoftWalls,
             wall: WallConfig {
                 epsilon: 24.0,
                 cutoff: 1.1,
             },
-            forces: ForceConfig {
-                enable_bonds: true,
-                enable_electrostatics: true,
-                repulsion_epsilon: 30.0,
-                bond_depth: 8.0,
-                bond_outer: 0.85,
-                valence_stiffness: 28.0,
-                valence_softness: 0.06,
-                enable_snap: true,
-                snap_damping: 0.85,
-                elec_strength: 3.0,
-                charge_transfer: 0.55,
-                elec_softening: 0.65,
-                elec_cutoff: 6.5,
-            },
+            forces: ForceConfig::default(),
             species: vec![
                 SpeciesConfig {
                     symbol: "H".into(),
@@ -383,6 +388,8 @@ impl SimConfig {
                 self.forces.repulsion_epsilon = parse_f64()?
             }
             "bond_depth" | "forces.bond_depth" => self.forces.bond_depth = parse_f64()?,
+            "polarity_boost" | "forces.polarity_boost" => self.forces.polarity_boost = parse_f64()?,
+            "en_repulsion" | "forces.en_repulsion" => self.forces.en_repulsion = parse_f64()?,
             "bond_outer" | "forces.bond_outer" => self.forces.bond_outer = parse_f64()?,
             "valence_stiffness" | "forces.valence_stiffness" => {
                 self.forces.valence_stiffness = parse_f64()?
@@ -469,7 +476,7 @@ impl SimConfig {
         "Settable keys for --set key=value:\n  \
          dimension (2|3), seed, dt, initial_speed, boundary (soft_walls|periodic), box (L|WxH|WxHxD)\n  \
          wall.epsilon, wall.cutoff\n  \
-         enable_bonds, enable_electrostatics, repulsion_epsilon, bond_depth, bond_outer,\n  \
+         enable_bonds, enable_electrostatics, repulsion_epsilon, bond_depth, polarity_boost, en_repulsion, bond_outer,\n  \
          valence_stiffness, valence_softness, enable_snap, snap_damping, elec_strength, charge_transfer, elec_softening, elec_cutoff\n  \
          species.<SYMBOL>.<count|mass|radius|valence|chi|name|color>\n\
          Species shorthand:\n  \

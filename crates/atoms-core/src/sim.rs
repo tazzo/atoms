@@ -323,7 +323,7 @@ impl Simulation {
             let cj = self.particles[b.j].coordination;
             let vi = self.config.species[self.particles[b.i].species_idx].max_valence;
             let vj = self.config.species[self.particles[b.j].species_idx].max_valence;
-            if ci > vi + 0.18 || cj > vj + 0.18 {
+            if ci > vi + 0.10 || cj > vj + 0.10 {
                 continue;
             }
 
@@ -1106,7 +1106,7 @@ mod tests {
         let mut cfg = SimConfig::simple_bonding();
         cfg.boundary = BoundaryMode::Periodic;
         cfg.box_size = [16.0, 16.0, 16.0];
-        cfg.dt = 0.0018;
+        cfg.dt = 0.0014;
         cfg.forces.enable_snap = true;
         cfg.forces.snap_damping = 0.85;
         cfg.forces.bond_depth = 8.0;
@@ -1190,5 +1190,39 @@ mod tests {
             "momentum must stay conserved across break/release: drift={:e}",
             after.momentum_drift
         );
+    }
+
+    #[test]
+    fn hydrogen_and_oxygen_prefer_water_over_chains() {
+        let cfg = SimConfig::simple_bonding();
+        let mut sim = Simulation::new(cfg).unwrap();
+        sim.step_n(12_000);
+        let d = sim.diagnostics();
+
+        let mut oh_bonds = 0usize;
+        let mut oo_bonds = 0usize;
+        for b in &sim.bonds {
+            if b.order < 0.30 {
+                continue;
+            }
+            let sa = sim.config.species[sim.particles[b.i].species_idx].symbol.as_str();
+            let sb = sim.config.species[sim.particles[b.j].species_idx].symbol.as_str();
+            match (sa, sb) {
+                ("O", "O") => oo_bonds += 1,
+                ("O", "H") | ("H", "O") => oh_bonds += 1,
+                _ => {}
+            }
+        }
+        let h2o_count = d
+            .molecules
+            .top_formulas
+            .iter()
+            .find(|(f, _)| f == "H2O")
+            .map(|(_, c)| *c)
+            .unwrap_or(0);
+
+        eprintln!("simple H+O result: O-H={oh_bonds}  O-O={oo_bonds}  H2O={h2o_count}  top={:?}", &d.molecules.top_formulas[..d.molecules.top_formulas.len().min(6)]);
+        assert!(oh_bonds > oo_bonds * 3, "expected O-H bonds >> O-O chains: oh={oh_bonds} oo={oo_bonds}");
+        assert!(h2o_count >= 5, "expected substantial H2O water formation: h2o={h2o_count}");
     }
 }

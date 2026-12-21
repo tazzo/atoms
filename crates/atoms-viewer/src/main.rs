@@ -960,6 +960,9 @@ struct App {
     /// (except when the user drags a live slider, which immediately syncs back via `EngineCmd`).
     sim: Simulation,
     engine: EngineHandle,
+    /// Generation of the last topology/preset/reset command; snapshots older than this
+    /// are discarded so particles and `config.species` can never go out of sync.
+    cfg_gen: u64,
     paused: bool,
     last_sent_paused: bool,
     last_sent_steps_per_snap: u64,
@@ -997,6 +1000,7 @@ impl App {
         Self {
             sim,
             engine,
+            cfg_gen: 0,
             paused: false,
             last_sent_paused: false,
             last_sent_steps_per_snap: ui_state.steps_per_frame,
@@ -1018,56 +1022,9 @@ impl App {
         }
     }
 
-    fn apply_pending_actions(&mut self) {
-        if let Some(new_dim) = self.ui_state.pending_switch_dim.take() {
-            let mut cfg = self.sim.config.clone();
-            cfg.dimension = new_dim;
-            let side = if new_dim == 3 { 18.0 } else { 32.0 };
-            cfg.box_size = [side, side, side];
-            self.camera = Camera2D::new(cfg.box_size);
-            self.camera3d = Camera3D::new(cfg.box_size);
-            self.ui_state.selected_atom = None;
-            self.ui_state.highlighted_formula = None;
-            self.ui_state.energy_history.clear();
-            self.ui_state.mol_history.clear();
-            self.sim.config = cfg.clone();
-            let gen = self.engine.next_gen();
-            self.engine.send(EngineCmd::SetConfig {
-                config: cfg,
-                gen,
-                status: Some(format!("Switched to {new_dim}D")),
-            });
-        }
-        if let Some(cfg) = self.ui_state.pending_apply_config.take() {
-            match cfg.validate() {
-                Ok(()) => {
-                    self.camera = Camera2D::new(cfg.box_size);
-                    self.camera3d = Camera3D::new(cfg.box_size);
-                    self.ui_state.selected_atom = None;
-                    self.ui_state.highlighted_formula = None;
-                    self.ui_state.energy_history.clear();
-                    self.ui_state.mol_history.clear();
-                    self.ui_state.clamp_species(cfg.species.len());
-                    self.sim.config = cfg.clone();
-                    let gen = self.engine.next_gen();
-                    self.engine.send(EngineCmd::SetConfig {
-                        config: cfg,
-                        gen,
-                        status: Some("Applied custom mixture!".into()),
-                    });
-                }
-                Err(e) => {
-                    self.ui_state.status_message =
-                        Some((format!("Invalid mix: {e}"), Instant::now()));
-                }
-            }
-        }
-        if let Some(preset) = self.ui_state.pending_preset.take() {
-            if let Some(mut cfg) = SimConfig::from_preset(preset) {
-                if self.sim.config.dimension == 3 && cfg.dimension != 3 {
-                    cfg.dimension = 3;
-                    cfg.box_size = [18.0, 18.0, 18.0];
-                }
+    fn replace_local_config(&mut self, cfg: SimConfig, status: Option<String>) {
+        match Simulation::new(cfg.clone()) {
+            Ok(mut new_sim) => {
                 self.camera = Camera2D::new(cfg.box_size);
                 self.camera3d = Camera3D::new(cfg.box_size);
                 self.ui_state.selected_atom = None;
@@ -1075,21 +1032,56 @@ impl App {
                 self.ui_state.energy_history.clear();
                 self.ui_state.mol_history.clear();
                 self.ui_state.clamp_species(cfg.species.len());
-                self.sim.config = cfg.clone();
+                self.last_diag = new_sim.diagnostics();
+                self.ui_state
+                    .mol_history
+                    .update(&self.last_diag.molecules, self.last_diag.step);
+                self.ui_state.push_energy(&self.last_diag);
+                self.sim = new_sim;
                 let gen = self.engine.next_gen();
+                self.cfg_gen = gen;
                 self.engine.send(EngineCmd::SetConfig {
                     config: cfg,
                     gen,
-                    status: None,
+                    status,
                 });
+            }
+            Err(e) => {
+                self.ui_state.status_message = Some((format!("Invalid mix: {e}"), Instant::now()));
+            }
+        }
+    }
+
+    fn apply_pending_actions(&mut self) {
+        if let Some(new_dim) = self.ui_state.pending_switch_dim.take() {
+            let mut cfg = self.sim.config.clone();
+            cfg.dimension = new_dim;
+            let side = if new_dim == 3 { 18.0 } else { 32.0 };
+            cfg.box_size = [side, side, side];
+            self.replace_local_config(cfg, Some(format!("Switched to {new_dim}D")));
+        }
+        if let Some(cfg) = self.ui_state.pending_apply_config.take() {
+            self.replace_local_config(cfg, Some("Applied custom mixture!".into()));
+        }
+        if let Some(preset) = self.ui_state.pending_preset.take() {
+            if let Some(mut cfg) = SimConfig::from_preset(preset) {
+                if self.sim.config.dimension == 3 && cfg.dimension != 3 {
+                    cfg.dimension = 3;
+                    cfg.box_size = [18.0, 18.0, 18.0];
+                }
+                self.replace_local_config(cfg, None);
             }
         }
         if self.ui_state.pending_reset {
             self.ui_state.pending_reset = false;
+            self.ui_state.selected_atom = None;
             self.ui_state.highlighted_formula = None;
             self.ui_state.energy_history.clear();
             self.ui_state.mol_history.clear();
+            self.sim.reset();
+            self.last_diag = self.sim.diagnostics();
             let gen = self.engine.next_gen();
+            self.cfg_gen = gen;
             self.engine.send(EngineCmd::Reset { gen });
         }
         if self.ui_state.pending_step_once {
@@ -1134,6 +1126,11 @@ impl App {
 
     fn pull_latest_snapshot(&mut self) {
         if let Some(snap) = self.engine.take_latest() {
+            // Drop any in-flight snapshot from a previous preset/config/reset so
+            // `particles` and `config.species` are never mismatched.
+            if snap.gen < self.cfg_gen {
+                return;
+            }
             let is_fresh_cfg = snap.gen >= self.engine.sent_gen;
             if snap.clear_history {
                 self.ui_state.energy_history.clear();

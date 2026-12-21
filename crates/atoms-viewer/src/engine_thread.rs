@@ -355,4 +355,40 @@ mod tests {
         assert!(saw_clear, "expected Reset command to publish clear_history snapshot");
         handle.shutdown();
     }
+
+    #[test]
+    fn switching_preset_fewer_species_keeps_snapshots_consistent() {
+        let sim = Simulation::new(SimConfig::carbohydrates()).unwrap();
+        let mut handle = EngineHandle::spawn(sim, 25);
+        thread::sleep(Duration::from_millis(60));
+
+        let hc = SimConfig::from_preset("hc").expect("hc preset");
+        let hc_species_len = hc.species.len();
+        assert!(hc_species_len < 3);
+
+        let cfg_gen = handle.next_gen();
+        handle.send(EngineCmd::SetConfig {
+            config: hc,
+            gen: cfg_gen,
+            status: None,
+        });
+
+        let mut saw_new = false;
+        for _ in 0..40 {
+            thread::sleep(Duration::from_millis(15));
+            if let Some(snap) = handle.take_latest() {
+                // Any snapshot with gen >= cfg_gen MUST match the new species count!
+                if snap.gen >= cfg_gen {
+                    assert_eq!(snap.config.species.len(), hc_species_len);
+                    for p in &snap.particles {
+                        assert!(p.species_idx < snap.config.species.len());
+                    }
+                    saw_new = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_new, "expected SetConfig snapshot for hc preset");
+        handle.shutdown();
+    }
 }

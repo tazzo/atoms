@@ -679,7 +679,7 @@ pub fn build_ui(
                             ui.add(egui::TextEdit::singleline(&mut sp.symbol).desired_width(34.0));
                             ui.add(egui::DragValue::new(&mut sp.count).speed(1.0).range(0..=400));
                             if ui
-                                .add(egui::DragValue::new(&mut sp.mass).speed(0.1).range(0.1..=20.0))
+                                .add(egui::DragValue::new(&mut sp.mass).speed(0.2).range(0.1..=64.0))
                                 .on_hover_text(format!("Auto radius r={:.2} (∝ m^1/3)", sp.radius))
                                 .changed()
                             {

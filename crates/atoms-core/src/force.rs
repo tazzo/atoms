@@ -20,10 +20,11 @@ pub fn smootherstep_down(t: f64) -> (f64, f64) {
 }
 
 /// Standard atomic radius derived from mass (constant 3D density: r ∝ m^(1/3)).
+/// Calibrated for real atomic mass proportions (H=1 -> r=0.25, C=12 -> r=0.57, N=14 -> r=0.60, O=16 -> r=0.63).
 /// Larger/heavier atoms automatically start core repulsion at a larger distance sigma_ij = r_i + r_j.
 #[inline]
 pub fn radius_from_mass(mass: f64) -> f64 {
-    (0.34 * mass.max(0.05).cbrt()).clamp(0.22, 1.40)
+    (0.25 * mass.max(0.05).cbrt()).clamp(0.18, 1.40)
 }
 
 /// Combined core contact distance sigma_ij = r_i + r_j.

@@ -191,14 +191,14 @@ impl SimConfig {
         }
     }
 
-    /// Two-species water chemistry sandbox (2:1 H-like 1-bond + O-like 2-bond).
+    /// Two-species water chemistry sandbox (2:1 H=1 + O=16, real mass proportions).
     pub fn simple_bonding() -> Self {
         Self {
             dimension: 2,
             seed: 7,
-            box_size: [32.0, 32.0, 32.0],
+            box_size: [36.0, 36.0, 36.0],
             dt: 0.0016,
-            initial_speed: 0.75,
+            initial_speed: 1.0,
             boundary: BoundaryMode::SoftWalls,
             wall: WallConfig {
                 epsilon: 24.0,
@@ -213,31 +213,31 @@ impl SimConfig {
                     radius: crate::force::radius_from_mass(1.0),
                     max_valence: 1.0,
                     electronegativity: 0.20,
-                    color: [0.68, 0.88, 0.98],
+                    color: [0.94, 0.96, 0.98],
                     count: 100,
                 },
                 SpeciesConfig {
                     symbol: "O".into(),
                     name: "Oxygen (2-bond)".into(),
-                    mass: 2.4,
-                    radius: crate::force::radius_from_mass(2.4),
+                    mass: 16.0,
+                    radius: crate::force::radius_from_mass(16.0),
                     max_valence: 2.0,
                     electronegativity: 0.85,
-                    color: [0.95, 0.38, 0.34],
+                    color: [0.98, 0.22, 0.26],
                     count: 50,
                 },
             ],
         }
     }
 
-    /// Three-to-four-species organic chemistry soup (CHON: H=1, O=2, N=3, C=4).
+    /// Four-species organic chemistry soup (CHON: H=1, C=12, N=14, O=16).
     pub fn organic_soup() -> Self {
         Self {
             dimension: 2,
             seed: 42,
-            box_size: [36.0, 36.0, 36.0],
+            box_size: [40.0, 40.0, 40.0],
             dt: 0.0016,
-            initial_speed: 0.80,
+            initial_speed: 1.0,
             boundary: BoundaryMode::SoftWalls,
             wall: WallConfig {
                 epsilon: 24.0,
@@ -252,51 +252,51 @@ impl SimConfig {
                     radius: crate::force::radius_from_mass(1.0),
                     max_valence: 1.0,
                     electronegativity: 0.20,
-                    color: [0.68, 0.88, 0.98],
+                    color: [0.94, 0.96, 0.98],
                     count: 84,
                 },
                 SpeciesConfig {
                     symbol: "O".into(),
                     name: "Oxygen (2-bond)".into(),
-                    mass: 2.4,
-                    radius: crate::force::radius_from_mass(2.4),
+                    mass: 16.0,
+                    radius: crate::force::radius_from_mass(16.0),
                     max_valence: 2.0,
                     electronegativity: 0.85,
-                    color: [0.95, 0.38, 0.34],
+                    color: [0.98, 0.22, 0.26],
                     count: 36,
                 },
                 SpeciesConfig {
                     symbol: "N".into(),
                     name: "Nitrogen (3-bond)".into(),
-                    mass: 2.1,
-                    radius: crate::force::radius_from_mass(2.1),
+                    mass: 14.0,
+                    radius: crate::force::radius_from_mass(14.0),
                     max_valence: 3.0,
                     electronegativity: 0.72,
-                    color: [0.69, 0.53, 1.00],
+                    color: [0.24, 0.56, 1.00],
                     count: 30,
                 },
                 SpeciesConfig {
                     symbol: "C".into(),
                     name: "Carbon (4-bond)".into(),
-                    mass: 2.0,
-                    radius: crate::force::radius_from_mass(2.0),
+                    mass: 12.0,
+                    radius: crate::force::radius_from_mass(12.0),
                     max_valence: 4.0,
                     electronegativity: 0.50,
-                    color: [0.34, 0.82, 0.62],
+                    color: [0.16, 0.82, 0.48],
                     count: 30,
                 },
             ],
         }
     }
 
-    /// Two-species hydrocarbon sandbox (H=1 + C=4 for chains, branches, and rings).
+    /// Two-species hydrocarbon sandbox (H=1 + C=12 for chains, branches, and rings).
     pub fn hydrocarbons() -> Self {
         Self {
             dimension: 2,
             seed: 13,
-            box_size: [34.0, 34.0, 34.0],
+            box_size: [36.0, 36.0, 36.0],
             dt: 0.0016,
-            initial_speed: 0.75,
+            initial_speed: 1.0,
             boundary: BoundaryMode::SoftWalls,
             wall: WallConfig {
                 epsilon: 24.0,
@@ -311,17 +311,17 @@ impl SimConfig {
                     radius: crate::force::radius_from_mass(1.0),
                     max_valence: 1.0,
                     electronegativity: 0.20,
-                    color: [0.68, 0.88, 0.98],
+                    color: [0.94, 0.96, 0.98],
                     count: 100,
                 },
                 SpeciesConfig {
                     symbol: "C".into(),
                     name: "Carbon (4-bond)".into(),
-                    mass: 2.0,
-                    radius: crate::force::radius_from_mass(2.0),
+                    mass: 12.0,
+                    radius: crate::force::radius_from_mass(12.0),
                     max_valence: 4.0,
                     electronegativity: 0.50,
-                    color: [0.34, 0.82, 0.62],
+                    color: [0.16, 0.82, 0.48],
                     count: 34,
                 },
             ],

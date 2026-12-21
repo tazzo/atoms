@@ -428,12 +428,14 @@ fn fill_instances(
             let chi_a = sim.config.species[sim.particles[b.j].species_idx].electronegativity;
             let chi_b = sim.config.species[sim.particles[b.i].species_idx].electronegativity;
             let polar = ((chi_a - chi_b).abs() / 0.7).clamp(0.0, 1.0) as f32;
+            // Neutral muted slate-gray (nonpolar) to subtle warm bronze (polar)
+            // so vibrant CPK atoms always pop clearly in front of bond sticks.
             let color = [
-                0.70 + 0.28 * polar,
-                0.86 - 0.14 * polar,
-                0.90 - 0.36 * polar,
+                0.42 + 0.24 * polar,
+                0.48 + 0.08 * polar,
+                0.56 - 0.16 * polar,
             ];
-            let width = (0.065 + 0.095 * b.order) as f32;
+            let width = (0.048 + 0.068 * b.order) as f32;
             bonds_out.push(BondInstance {
                 a: [pa.x as f32, pa.y as f32],
                 b: [pb.x as f32, pb.y as f32],

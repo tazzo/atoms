@@ -1,11 +1,11 @@
-# Default configuration for Phase 2 (2D CHON simplified chemistry with snap-lock bonds)
+# Default configuration for Phase 2 (2D CHON simplified chemistry with real mass proportions)
 # Run with: atoms-viewer --config config/default.toml
 
 dimension = 2
 seed = 42
-box_size = [36.0, 36.0, 36.0]
+box_size = [40.0, 40.0, 40.0]
 dt = 0.0016
-initial_speed = 0.80
+initial_speed = 1.0
 boundary = "soft_walls"
 
 [wall]
@@ -33,38 +33,38 @@ elec_cutoff = 6.5
 symbol = "H"
 name = "Hydrogen (1-bond)"
 mass = 1.0
-radius = 0.34
+radius = 0.25
 max_valence = 1.0
 electronegativity = 0.20
-color = [0.68, 0.88, 0.98]
+color = [0.94, 0.96, 0.98]
 count = 84
 
 [[species]]
 symbol = "O"
 name = "Oxygen (2-bond)"
-mass = 2.4
-radius = 0.46
+mass = 16.0
+radius = 0.63
 max_valence = 2.0
 electronegativity = 0.85
-color = [0.95, 0.38, 0.34]
+color = [0.98, 0.22, 0.26]
 count = 36
 
 [[species]]
 symbol = "N"
 name = "Nitrogen (3-bond)"
-mass = 2.1
-radius = 0.44
+mass = 14.0
+radius = 0.60
 max_valence = 3.0
 electronegativity = 0.72
-color = [0.69, 0.53, 1.00]
+color = [0.24, 0.56, 1.00]
 count = 30
 
 [[species]]
 symbol = "C"
 name = "Carbon (4-bond)"
-mass = 2.0
-radius = 0.43
+mass = 12.0
+radius = 0.57
 max_valence = 4.0
 electronegativity = 0.50
-color = [0.34, 0.82, 0.62]
+color = [0.16, 0.82, 0.48]
 count = 30

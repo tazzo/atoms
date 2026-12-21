@@ -338,17 +338,31 @@ impl Simulation {
 
             let v_rel = self.particles[b.i].vel - self.particles[b.j].vel;
             let v_par = v_rel.dot(n_hat);
-            let dv_remove = (1.0 - alpha) * v_par;
+            let e_par = 0.5 * mu * v_par * v_par;
 
-            // Only snap-absorb when there is meaningful radial speed.
-            if v_par.abs() > 1e-6 {
+            // Cap absorbed energy at the pair's actual bond depth D_ij so weak bonds
+            // (e.g. O-O ≈ 3.3) store little energy and break easily, while strong bonds
+            // (e.g. O-H ≈ 12.4) absorb much more motion and require strong collisions to break.
+            let d_ij = pair_well_depth(
+                &self.config.forces,
+                &self.config.species[self.particles[b.i].species_idx],
+                &self.config.species[self.particles[b.j].species_idx],
+            );
+            let want_absorbed = e_par * (1.0 - alpha * alpha);
+            let absorbed = want_absorbed.min(d_ij);
+
+            if v_par.abs() > 1e-6 && absorbed > 1e-12 {
+                let remaining_e = (e_par - absorbed).max(0.0);
+                let target_sign = if v_par >= 0.0 { 1.0 } else { -1.0 };
+                let v_new = target_sign * (2.0 * remaining_e / mu).sqrt();
+                let dv_remove = v_par - v_new;
+
                 self.particles[b.i].vel -= n_hat * ((mu / mi) * dv_remove);
                 self.particles[b.j].vel += n_hat * ((mu / mj) * dv_remove);
                 if is_2d {
                     self.particles[b.i].vel.zero_z();
                     self.particles[b.j].vel.zero_z();
                 }
-                let absorbed = 0.5 * mu * v_par * v_par * (1.0 - alpha * alpha);
                 self.locked_bonds.insert(key, absorbed);
                 self.bonds_snapped += 1;
                 b.locked = true;
@@ -1224,5 +1238,39 @@ mod tests {
         eprintln!("simple H+O result: O-H={oh_bonds}  O-O={oo_bonds}  H2O={h2o_count}  top={:?}", &d.molecules.top_formulas[..d.molecules.top_formulas.len().min(6)]);
         assert!(oh_bonds > oo_bonds * 3, "expected O-H bonds >> O-O chains: oh={oh_bonds} oo={oo_bonds}");
         assert!(h2o_count >= 5, "expected substantial H2O water formation: h2o={h2o_count}");
+    }
+
+    #[test]
+    fn stored_energy_is_capped_by_bond_strength_oo_vs_oh() {
+        let make_pair = |sp_a: usize, sp_b: usize, speed_a: f64, speed_b: f64| -> (f64, f64, f64) {
+            let mut cfg = SimConfig::simple_bonding();
+            cfg.boundary = BoundaryMode::Periodic;
+            cfg.box_size = [20.0, 20.0, 20.0];
+            cfg.dt = 0.0012;
+            cfg.species[0].count = if sp_a == 0 { 1 } else { 0 } + if sp_b == 0 { 1 } else { 0 };
+            cfg.species[1].count = if sp_a == 1 { 1 } else { 0 } + if sp_b == 1 { 1 } else { 0 };
+            let mut sim = Simulation::new(cfg.clone()).unwrap();
+            let d_ij = pair_well_depth(&cfg.forces, &cfg.species[sp_a], &cfg.species[sp_b]);
+            sim.particles[0].pos = Vec3::new(9.1, 10.0, 0.0);
+            sim.particles[1].pos = Vec3::new(10.9, 10.0, 0.0);
+            sim.particles[0].vel = Vec3::new(speed_a, 0.0, 0.0);
+            sim.particles[1].vel = Vec3::new(-speed_b, 0.0, 0.0);
+            sim.rebaseline();
+            sim.step_n(2_000);
+            let d = sim.diagnostics();
+            (d_ij, d.energy.internal, d.energy_drift_rel.abs())
+        };
+
+        let (d_oo, stored_oo, drift_oo) = make_pair(1, 1, 0.5, 0.5);
+        let (d_oh, stored_oh, drift_oh) = make_pair(0, 1, 2.0, 0.125);
+
+        eprintln!("bond storage cap: O-O D={d_oo:.2} stored={stored_oo:.2} | O-H D={d_oh:.2} stored={stored_oh:.2}");
+        assert!(stored_oo <= d_oo + 1e-9, "O-O exceeded its bond strength cap!");
+        assert!(stored_oh <= d_oh + 1e-9, "O-H exceeded its bond strength cap!");
+        assert!(
+            stored_oh > stored_oo * 2.0,
+            "expected strong O-H to store much more energy than weak O-O: oh={stored_oh:.2} oo={stored_oo:.2}"
+        );
+        assert!(drift_oo < 2e-3 && drift_oh < 2e-3);
     }
 }

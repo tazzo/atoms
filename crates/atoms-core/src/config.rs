@@ -109,7 +109,7 @@ impl Default for ForceConfig {
             bond_depth: 8.0,
             polarity_boost: default_polarity_boost(),
             en_repulsion: default_en_repulsion(),
-            bond_outer: 0.72,
+            bond_outer: 0.42,
             valence_stiffness: 34.0,
             valence_softness: default_valence_softness(),
             enable_snap: default_enable_snap(),
@@ -197,7 +197,7 @@ impl SimConfig {
             dimension: 2,
             seed: 7,
             box_size: [36.0, 36.0, 36.0],
-            dt: 0.0016,
+            dt: 0.0012,
             initial_speed: 1.0,
             boundary: BoundaryMode::SoftWalls,
             wall: WallConfig {
@@ -236,7 +236,7 @@ impl SimConfig {
             dimension: 2,
             seed: 42,
             box_size: [40.0, 40.0, 40.0],
-            dt: 0.0016,
+            dt: 0.0012,
             initial_speed: 1.0,
             boundary: BoundaryMode::SoftWalls,
             wall: WallConfig {
@@ -295,7 +295,7 @@ impl SimConfig {
             dimension: 2,
             seed: 13,
             box_size: [36.0, 36.0, 36.0],
-            dt: 0.0016,
+            dt: 0.0012,
             initial_speed: 1.0,
             boundary: BoundaryMode::SoftWalls,
             wall: WallConfig {

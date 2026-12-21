@@ -388,7 +388,7 @@ pub fn build_ui(
                             .on_hover_text("Fraction of radial collision speed stored inside the bond on capture")
                             .changed();
                         changed |= ui
-                            .add(egui::Slider::new(&mut sim.config.forces.bond_outer, 0.3..=2.0).text("Bond range"))
+                            .add(egui::Slider::new(&mut sim.config.forces.bond_outer, 0.20..=1.50).text("Bond range"))
                             .changed();
                         changed |= ui
                             .add(egui::Slider::new(&mut sim.config.forces.valence_stiffness, 0.0..=45.0).text("Valence k"))

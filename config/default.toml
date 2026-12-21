@@ -4,7 +4,7 @@
 dimension = 2
 seed = 42
 box_size = [40.0, 40.0, 40.0]
-dt = 0.0016
+dt = 0.0012
 initial_speed = 1.0
 boundary = "soft_walls"
 
@@ -19,7 +19,7 @@ repulsion_epsilon = 30.0
 bond_depth = 8.0
 polarity_boost = 0.85
 en_repulsion = 6.5
-bond_outer = 0.72
+bond_outer = 0.42
 valence_stiffness = 34.0
 valence_softness = 0.055
 enable_snap = true

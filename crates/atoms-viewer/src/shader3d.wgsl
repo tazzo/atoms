@@ -178,7 +178,7 @@ fn vs_atom3d(@builtin(vertex_index) vid: u32, inst: AtomInstance3D) -> AtomOut3D
         vec2<f32>(-1.0,  1.0),
     );
     let local = corners[vid];
-    let expand = select(1.06, 1.58, inst.selected > 0.5);
+    let expand = select(1.06, 1.85, inst.selected > 0.5);
     let r_quad = inst.radius * expand;
     let world = inst.pos + (u.cam_right.xyz * local.x + u.cam_up.xyz * local.y) * r_quad;
 
@@ -198,8 +198,25 @@ fn fs_atom3d(in: AtomOut3D) -> FragOut3D {
     let d = length(in.local);
     var out: FragOut3D;
 
-    // Selection ring around sphere
-    if (in.selected > 0.5 && d > 1.03) {
+    // Selection ring (1.0 = gold inspector) and/or molecule highlight halo (>= 1.5 = cyan beacon)
+    if (in.selected > 0.5 && d > 1.02) {
+        if (in.selected >= 1.5) {
+            let core_ring = 1.0 - smoothstep(0.0, 0.17, abs(d - 1.38));
+            let soft_glow = (1.0 - smoothstep(1.02, 1.82, d)) * 0.42;
+            let a = max(core_ring * 0.96, soft_glow);
+            if (a <= 0.01) {
+                discard;
+            }
+            let halo_col = select(
+                vec3<f32>(0.06, 0.84, 1.0),
+                vec3<f32>(1.0, 0.82, 0.16),
+                in.selected >= 2.5,
+            );
+            out.color = vec4<f32>(halo_col, a);
+            // X-ray beacon depth so highlighted molecules stay easy to spot even behind other atoms!
+            out.depth = 0.0002;
+            return out;
+        }
         let ring = 1.0 - smoothstep(0.0, 0.14, abs(d - 1.32));
         if (ring <= 0.01) {
             discard;
@@ -230,7 +247,9 @@ fn fs_atom3d(in: AtomOut3D) -> FragOut3D {
     // Subtle distance atmospheric fade for crisp 3D depth perception
     let dist = length(u.cam_pos.xyz - in.world_center);
     let max_d = max(u.box_size.x * 3.0, 1.0);
-    let depth_fade = clamp(1.12 - 0.34 * (dist / max_d), 0.72, 1.0);
+    let is_hl = in.selected >= 1.5;
+    let is_dim = in.selected < -0.5;
+    let depth_fade = select(clamp(1.12 - 0.34 * (dist / max_d), 0.72, 1.0), 1.08, is_hl);
 
     // Subtle charge rim tint
     let q = clamp(in.charge_norm, -1.0, 1.0);
@@ -238,8 +257,15 @@ fn fs_atom3d(in: AtomOut3D) -> FragOut3D {
     let q_color = srgb_to_linear(select(vec3<f32>(0.25, 0.65, 1.0), vec3<f32>(1.0, 0.42, 0.28), q > 0.0));
 
     let base_col = srgb_to_linear(in.color);
-    let shaded = (base_col * diffuse + vec3<f32>(spec)) * depth_fade;
-    let rgb = mix(shaded, q_color, rim_mask * 0.38);
+    let spec_mul = select(select(1.0, 1.25, is_hl), 0.06, is_dim);
+    let shaded = (base_col * diffuse + vec3<f32>(spec * spec_mul)) * depth_fade;
+    var rgb = mix(shaded, q_color, rim_mask * select(0.38, 0.06, is_dim));
+    if (is_dim) {
+        rgb = rgb * 0.16 + vec3<f32>(0.008, 0.011, 0.018);
+    } else if (is_hl) {
+        let cyan_rim = smoothstep(0.68, 1.0, d);
+        rgb = mix(rgb, vec3<f32>(0.10, 0.90, 1.0), cyan_rim * 0.45);
+    }
     out.color = vec4<f32>(rgb, 1.0);
     return out;
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use atoms_core::{BoundaryMode, Diagnostics, SimConfig, Simulation};
+use atoms_core::{BoundaryMode, Diagnostics, MoleculeCensus, SimConfig, Simulation};
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::ScreenDescriptor;
 use render3d::{fill_instances_3d, AtomInstance3D, BondInstance3D, Camera3D, WorldRenderer3D};
@@ -386,6 +386,7 @@ impl WorldRenderer {
 
 fn fill_instances(
     sim: &Simulation,
+    census: &MoleculeCensus,
     ui_state: &UiState,
     atoms_out: &mut Vec<AtomInstance>,
     bonds_out: &mut Vec<BondInstance>,
@@ -395,6 +396,14 @@ fn fill_instances(
 
     let ref_speed = (sim.config.initial_speed.max(0.5) * 2.5) as f32;
     let selected = ui_state.selected_atom;
+    let hl_active = ui_state.highlighted_formula.is_some();
+    let hl_idx = ui_state
+        .highlighted_formula
+        .as_deref()
+        .and_then(|f| census.formula_stats.iter().position(|s| s.formula == f));
+    let is_hl_atom = |idx: usize| -> bool {
+        hl_idx.is_some() && census.atom_formula_ids.get(idx).copied().flatten() == hl_idx
+    };
 
     for (idx, p) in sim.particles.iter().enumerate() {
         let sp = &sim.config.species[p.species_idx];
@@ -404,11 +413,20 @@ fn fill_instances(
             ColorMode::Charge => charge_ramp((p.charge as f32 * 2.2).clamp(-1.0, 1.0)),
         };
         let visual_radius = (p.radius * 0.60) as f32;
+        let is_sel = selected == Some(idx);
+        let is_hl = is_hl_atom(idx);
+        let sel_flag = match (is_sel, is_hl, hl_active) {
+            (true, true, _) => 3.0,
+            (false, true, _) => 2.0,
+            (true, false, _) => 1.0,
+            (false, false, true) => -1.0,
+            (false, false, false) => 0.0,
+        };
 
         atoms_out.push(AtomInstance {
             pos: [p.pos.x as f32, p.pos.y as f32],
-            radius: visual_radius,
-            selected: if selected == Some(idx) { 1.0 } else { 0.0 },
+            radius: if is_hl { visual_radius * 1.15 } else { visual_radius },
+            selected: sel_flag,
             color,
             charge_norm: (p.charge as f32 * 2.0).clamp(-1.0, 1.0),
         });
@@ -427,22 +445,28 @@ fn fill_instances(
             if (pa.x - pb.x).abs() > 0.5 * lx || (pa.y - pb.y).abs() > 0.5 * ly {
                 continue;
             }
-            let chi_a = sim.config.species[sim.particles[b.j].species_idx].electronegativity;
-            let chi_b = sim.config.species[sim.particles[b.i].species_idx].electronegativity;
-            let polar = ((chi_a - chi_b).abs() / 0.7).clamp(0.0, 1.0) as f32;
-            // Neutral muted slate-gray (nonpolar) to subtle warm bronze (polar)
-            // so vibrant CPK atoms always pop clearly in front of bond sticks.
-            let color = [
-                0.42 + 0.24 * polar,
-                0.48 + 0.08 * polar,
-                0.56 - 0.16 * polar,
-            ];
-            let width = (0.048 + 0.068 * b.order) as f32;
+            let bond_hl = is_hl_atom(b.i) && is_hl_atom(b.j);
+            let (color, width, order_out) = if bond_hl {
+                ([0.36, 0.95, 1.0], (0.075 + 0.095 * b.order) as f32, 1.0)
+            } else if hl_active {
+                ([0.20, 0.25, 0.32], (0.035 + 0.042 * b.order) as f32, 0.14)
+            } else {
+                let chi_a = sim.config.species[sim.particles[b.j].species_idx].electronegativity;
+                let chi_b = sim.config.species[sim.particles[b.i].species_idx].electronegativity;
+                let polar = ((chi_a - chi_b).abs() / 0.7).clamp(0.0, 1.0) as f32;
+                // Neutral muted slate-gray (nonpolar) to subtle warm bronze (polar)
+                // so vibrant CPK atoms always pop clearly in front of bond sticks.
+                (
+                    [0.42 + 0.24 * polar, 0.48 + 0.08 * polar, 0.56 - 0.16 * polar],
+                    (0.048 + 0.068 * b.order) as f32,
+                    b.order as f32,
+                )
+            };
             bonds_out.push(BondInstance {
                 a: [pa.x as f32, pa.y as f32],
                 b: [pb.x as f32, pb.y as f32],
                 width,
-                order: b.order as f32,
+                order: order_out,
                 color,
             });
         }
@@ -589,6 +613,7 @@ struct ShotOptions {
     show_ui: bool,
     show_mol_strip: bool,
     mol_filter: MoleculeFilter,
+    highlight_formula: Option<String>,
     builder_open: bool,
     forces_open: bool,
     panel_scroll_y: Option<f32>,
@@ -682,6 +707,20 @@ fn render_headless_screenshot(
     let diag = sim.diagnostics();
     ui_state.mol_history.update(&diag.molecules, diag.step);
     ui_state.selected_atom = resolve_select_target(&sim, opts.select_atom.as_ref());
+    if let Some(hl) = &opts.highlight_formula {
+        ui_state.highlighted_formula = if hl == "auto" {
+            // Pick the largest rare (count == 1) active molecule so the halo beacon really shines!
+            diag.molecules
+                .formula_stats
+                .iter()
+                .filter(|s| s.count == 1)
+                .max_by_key(|s| s.size)
+                .or_else(|| diag.molecules.formula_stats.first())
+                .map(|s| s.formula.clone())
+        } else {
+            Some(hl.clone())
+        };
+    }
 
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -787,7 +826,7 @@ fn render_headless_screenshot(
         let u3d = cam3d.uniforms(sim_width as f32, sim_height as f32, sim.config.box_size);
         let mut atoms3d = Vec::new();
         let mut bonds3d = Vec::new();
-        fill_instances_3d(&sim, &ui_state, &mut atoms3d, &mut bonds3d);
+        fill_instances_3d(&sim, &diag.molecules, &ui_state, &mut atoms3d, &mut bonds3d);
         drawn_bonds = bonds3d.len();
         world3d.ensure_depth_size(&device, opts.width, opts.height);
         world3d.upload(&device, &queue, &u3d, &atoms3d, &bonds3d);
@@ -813,7 +852,7 @@ fn render_headless_screenshot(
 
         let mut atom_inst = Vec::new();
         let mut bond_inst = Vec::new();
-        fill_instances(&sim, &ui_state, &mut atom_inst, &mut bond_inst);
+        fill_instances(&sim, &diag.molecules, &ui_state, &mut atom_inst, &mut bond_inst);
         drawn_bonds = bond_inst.len();
         world.upload(&device, &queue, &uniforms, &atom_inst, &bond_inst);
         world.encode(
@@ -952,6 +991,7 @@ impl App {
                 self.last_diag = new_sim.diagnostics();
                 self.sim = new_sim;
                 self.ui_state.selected_atom = None;
+                self.ui_state.highlighted_formula = None;
                 self.ui_state.energy_history.clear();
                 self.ui_state.mol_history.clear();
                 self.ui_state.push_energy(&self.last_diag);
@@ -968,6 +1008,7 @@ impl App {
                     self.last_diag = new_sim.diagnostics();
                     self.sim = new_sim;
                     self.ui_state.selected_atom = None;
+                    self.ui_state.highlighted_formula = None;
                     self.ui_state.energy_history.clear();
                     self.ui_state.mol_history.clear();
                     self.ui_state.push_energy(&self.last_diag);
@@ -999,6 +1040,7 @@ impl App {
                     self.last_diag = new_sim.diagnostics();
                     self.sim = new_sim;
                     self.ui_state.selected_atom = None;
+                    self.ui_state.highlighted_formula = None;
                     self.ui_state.energy_history.clear();
                     self.ui_state.mol_history.clear();
                     self.ui_state.push_energy(&self.last_diag);
@@ -1011,6 +1053,7 @@ impl App {
             self.ui_state.pending_reset = false;
             self.sim.reset();
             self.last_diag = self.sim.diagnostics();
+            self.ui_state.highlighted_formula = None;
             self.ui_state.energy_history.clear();
             self.ui_state.mol_history.clear();
             self.ui_state.push_energy(&self.last_diag);
@@ -1175,6 +1218,7 @@ impl App {
                 .uniforms(sim_w as f32, sim_h as f32, self.sim.config.box_size);
             fill_instances_3d(
                 &self.sim,
+                &self.last_diag.molecules,
                 &self.ui_state,
                 &mut self.atoms3d_inst,
                 &mut self.bonds3d_inst,
@@ -1188,7 +1232,13 @@ impl App {
             );
         } else {
             let uniforms = self.camera.uniforms(sim_w as f32, sim_h as f32, self.sim.config.box_size);
-            fill_instances(&self.sim, &self.ui_state, &mut self.atoms_inst, &mut self.bonds_inst);
+            fill_instances(
+                &self.sim,
+                &self.last_diag.molecules,
+                &self.ui_state,
+                &mut self.atoms_inst,
+                &mut self.bonds_inst,
+            );
             gpu.world
                 .upload(&gpu.device, &gpu.queue, &uniforms, &self.atoms_inst, &self.bonds_inst);
         }
@@ -1606,6 +1656,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut show_ui = true;
     let mut show_mol_strip = true;
     let mut mol_filter = MoleculeFilter::All;
+    let mut highlight_formula: Option<String> = None;
     let mut builder_open = false;
     let mut forces_open = false;
     let mut panel_scroll_y: Option<f32> = None;
@@ -1671,6 +1722,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     other => return Err(format!("invalid --mol-filter '{other}' (all|complete)").into()),
                 }
             }
+            "--highlight" => {
+                highlight_formula = Some(args.next().ok_or("missing --highlight FORMULA|auto")?);
+            }
             "--forces-open" => forces_open = true,
             "--builder-open" => builder_open = true,
             "--scroll-panel" => panel_scroll_y = Some(args.next().ok_or("missing --scroll-panel value")?.parse()?),
@@ -1728,6 +1782,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                      UI / Screenshot control:\n                    \
                      --headless [--steps N] --screenshot out.png [--size WxH]\n                    \
                      [--panel open|closed | --no-ui] [--mol-strip on|off] [--mol-filter all|complete]\n                    \
+                     [--highlight FORMULA|auto] [--builder-open] [--forces-open] [--scroll-panel Y]\n                    \
                      [--builder-open] [--forces-open] [--scroll-panel Y]\n                    \
                      [--color species|charge|speed] [--no-bonds] [--plot A,B] [--open-combo sp_a|sp_b]\n                    \
                      [--dim 2|3] [--orbit YAW,PITCH] [--select ID|auto] [--inspector-pos X,Y]\n                    \
@@ -1785,6 +1840,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 show_ui,
                 show_mol_strip,
                 mol_filter,
+                highlight_formula,
                 builder_open,
                 forces_open,
                 panel_scroll_y,
@@ -1811,6 +1867,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.ui_state.panel_open = panel_open;
     app.ui_state.show_mol_strip = show_mol_strip;
     app.ui_state.mol_filter = mol_filter;
+    app.ui_state.highlighted_formula = highlight_formula;
     app.ui_state.builder_open = builder_open;
     if builder_open {
         app.ui_state.draft_config = Some(app.sim.config.clone());

@@ -40,6 +40,7 @@ pub struct UiState {
     pub show_bonds: bool,
     pub show_mol_strip: bool,
     pub mol_filter: MoleculeFilter,
+    pub highlighted_formula: Option<String>,
     pub mol_history: MoleculeHistory,
     pub selected_atom: Option<usize>,
     pub plot_species_a: usize,
@@ -73,6 +74,7 @@ impl UiState {
             show_bonds: true,
             show_mol_strip: true,
             mol_filter: MoleculeFilter::All,
+            highlighted_formula: None,
             mol_history: MoleculeHistory::new(18_000),
             selected_atom: None,
             plot_species_a: 0,
@@ -1112,6 +1114,20 @@ fn draw_molecule_strip(ui: &mut egui::Ui, diag: &Diagnostics, ui_state: &mut UiS
             MoleculeFilter::Complete,
             RichText::new("Complete").small(),
         );
+        if let Some(hl) = ui_state.highlighted_formula.clone() {
+            ui.add_space(6.0);
+            if ui
+                .small_button(
+                    RichText::new(format!("Focus: {hl} ×"))
+                        .color(Color32::from_rgb(72, 240, 255))
+                        .strong(),
+                )
+                .on_hover_text("Clear molecule highlight")
+                .clicked()
+            {
+                ui_state.highlighted_formula = None;
+            }
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button("×").on_hover_text("Hide molecule grid").clicked() {
                 ui_state.show_mol_strip = false;
@@ -1179,17 +1195,27 @@ fn draw_molecule_strip(ui: &mut egui::Ui, diag: &Diagnostics, ui_state: &mut UiS
         let y = grid_rect.top() + row as f32 * (CARD_H + GAP_Y);
         let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(CARD_W, CARD_H));
 
+        let is_hl = ui_state.highlighted_formula.as_deref() == Some(slot.formula.as_str());
         let alpha = slot.opacity(ttl);
         let fade = |c: Color32| -> Color32 {
             Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha * 255.0).round() as u8)
         };
 
-        let (bg, border, dot, text_col) = if slot.count == 0 {
+        let (bg, border, dot, text_col, stroke_w) = if is_hl {
+            (
+                Color32::from_rgb(18, 48, 60),
+                Color32::from_rgb(64, 240, 255),
+                Color32::from_rgb(88, 246, 255),
+                Color32::from_rgb(236, 252, 255),
+                2.0_f32,
+            )
+        } else if slot.count == 0 {
             (
                 fade(Color32::from_rgb(24, 28, 36)),
                 fade(Color32::from_rgb(70, 78, 92)),
                 fade(Color32::from_rgb(110, 118, 132)),
                 fade(Color32::from_rgb(148, 156, 170)),
+                1.0_f32,
             )
         } else if slot.is_complete() {
             (
@@ -1197,6 +1223,7 @@ fn draw_molecule_strip(ui: &mut egui::Ui, diag: &Diagnostics, ui_state: &mut UiS
                 Color32::from_rgb(62, 188, 124),
                 Color32::from_rgb(72, 224, 144),
                 Color32::from_rgb(225, 248, 236),
+                1.0_f32,
             )
         } else {
             (
@@ -1204,6 +1231,7 @@ fn draw_molecule_strip(ui: &mut egui::Ui, diag: &Diagnostics, ui_state: &mut UiS
                 Color32::from_rgb(198, 148, 62),
                 Color32::from_rgb(242, 186, 86),
                 Color32::from_rgb(248, 234, 204),
+                1.0_f32,
             )
         };
 
@@ -1212,7 +1240,7 @@ fn draw_molecule_strip(ui: &mut egui::Ui, diag: &Diagnostics, ui_state: &mut UiS
         painter.rect_stroke(
             card,
             CornerRadius::same(4),
-            Stroke::new(1.0_f32, border),
+            Stroke::new(stroke_w, border),
             egui::StrokeKind::Inside,
         );
         painter.circle_filled(Pos2::new(card.left() + 8.0, card.center().y), 3.0, dot);
@@ -1248,8 +1276,18 @@ fn draw_molecule_strip(ui: &mut egui::Ui, diag: &Diagnostics, ui_state: &mut UiS
             },
         );
 
-        // Hover tooltip with full stoichiometry & aging info
-        let resp = ui.interact(card, egui::Id::new(("mol_card", &slot.formula)), egui::Sense::hover());
+        // Click to highlight/unhighlight all instances of this molecule in the 2D/3D view!
+        let resp = ui.interact(card, egui::Id::new(("mol_card", &slot.formula)), egui::Sense::click());
+        if resp.clicked() {
+            if is_hl {
+                ui_state.highlighted_formula = None;
+            } else if slot.count > 0 {
+                ui_state.highlighted_formula = Some(slot.formula.clone());
+            }
+        }
+        if slot.count > 0 || is_hl {
+            resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
         resp.on_hover_text(if slot.count == 0 {
             let left = ttl.saturating_sub(slot.age_at_zero_steps);
             format!(
@@ -1261,14 +1299,15 @@ fn draw_molecule_strip(ui: &mut egui::Ui, diag: &Diagnostics, ui_state: &mut UiS
             )
         } else {
             format!(
-                "{}  (count: {}, complete: {}/{}, peak: {})\nAtoms: {}  •  Min open valence slots: {}",
+                "{}  (count: {}, complete: {}/{}, peak: {})\nAtoms: {}  •  Min open valence slots: {}\n{}",
                 slot.formula,
                 slot.count,
                 slot.complete_count,
                 slot.count,
                 slot.peak_count,
                 slot.size,
-                slot.free_slots
+                slot.free_slots,
+                if is_hl { "Click to clear highlight" } else { "Click to highlight in cube/box" }
             )
         });
     }

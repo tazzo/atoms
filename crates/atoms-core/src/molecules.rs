@@ -84,6 +84,8 @@ pub struct MoleculeCensus {
     pub top_formulas: Vec<(String, usize)>,
     /// Detailed per-formula stats including valence completion status.
     pub formula_stats: Vec<FormulaStat>,
+    /// Per-atom index into `formula_stats` (`None` for free single atoms).
+    pub atom_formula_ids: Vec<Option<usize>>,
 }
 
 /// A stable-ordered slot inside the aging molecule summary tracker.
@@ -259,6 +261,7 @@ pub fn compute_census(
     let mut free_atoms = 0usize;
     let mut largest_size = 1usize;
     let mut formulas: HashMap<String, FormulaStat> = HashMap::new();
+    let mut root_formula: HashMap<usize, String> = HashMap::new();
 
     for (root, counts) in comp_counts {
         let size: usize = counts.iter().sum();
@@ -274,6 +277,7 @@ pub fn compute_census(
             complete_molecules += 1;
         }
         let formula = format_formula(&counts, species);
+        root_formula.insert(root, formula.clone());
         let entry = formulas.entry(formula.clone()).or_insert(FormulaStat {
             formula,
             count: 0,
@@ -294,6 +298,18 @@ pub fn compute_census(
         .iter()
         .map(|s| (s.formula.clone(), s.count))
         .collect();
+    let formula_to_idx: HashMap<&str, usize> = formula_stats
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| (s.formula.as_str(), idx))
+        .collect();
+    let mut atom_formula_ids = vec![None; n];
+    for i in 0..n {
+        let root = uf.find(i);
+        if let Some(f) = root_formula.get(&root) {
+            atom_formula_ids[i] = formula_to_idx.get(f.as_str()).copied();
+        }
+    }
 
     MoleculeCensus {
         bonded_molecules,
@@ -302,6 +318,7 @@ pub fn compute_census(
         largest_size,
         top_formulas,
         formula_stats,
+        atom_formula_ids,
     }
 }
 

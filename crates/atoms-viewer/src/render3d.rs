@@ -1,4 +1,4 @@
-use atoms_core::Simulation;
+use atoms_core::{MoleculeCensus, Simulation};
 use bytemuck::{Pod, Zeroable};
 
 use crate::ui::{ColorMode, UiState};
@@ -471,6 +471,7 @@ impl WorldRenderer3D {
 
 pub fn fill_instances_3d(
     sim: &Simulation,
+    census: &MoleculeCensus,
     ui_state: &UiState,
     atoms_out: &mut Vec<AtomInstance3D>,
     bonds_out: &mut Vec<BondInstance3D>,
@@ -480,6 +481,14 @@ pub fn fill_instances_3d(
 
     let ref_speed = (sim.config.initial_speed.max(0.5) * 2.5) as f32;
     let selected = ui_state.selected_atom;
+    let hl_active = ui_state.highlighted_formula.is_some();
+    let hl_idx = ui_state
+        .highlighted_formula
+        .as_deref()
+        .and_then(|f| census.formula_stats.iter().position(|s| s.formula == f));
+    let is_hl_atom = |idx: usize| -> bool {
+        hl_idx.is_some() && census.atom_formula_ids.get(idx).copied().flatten() == hl_idx
+    };
 
     for (idx, p) in sim.particles.iter().enumerate() {
         let sp = &sim.config.species[p.species_idx];
@@ -489,11 +498,20 @@ pub fn fill_instances_3d(
             ColorMode::Charge => charge_ramp((p.charge as f32 * 2.2).clamp(-1.0, 1.0)),
         };
         let visual_radius = (p.radius * 0.72) as f32;
+        let is_sel = selected == Some(idx);
+        let is_hl = is_hl_atom(idx);
+        let sel_flag = match (is_sel, is_hl, hl_active) {
+            (true, true, _) => 3.0,
+            (false, true, _) => 2.0,
+            (true, false, _) => 1.0,
+            (false, false, true) => -1.0,
+            (false, false, false) => 0.0,
+        };
 
         atoms_out.push(AtomInstance3D {
             pos: [p.pos.x as f32, p.pos.y as f32, p.pos.z as f32],
-            radius: visual_radius,
-            selected: if selected == Some(idx) { 1.0 } else { 0.0 },
+            radius: if is_hl { visual_radius * 1.12 } else { visual_radius },
+            selected: sel_flag,
             color,
             charge_norm: (p.charge as f32 * 2.0).clamp(-1.0, 1.0),
         });
@@ -515,20 +533,26 @@ pub fn fill_instances_3d(
             {
                 continue;
             }
-            let chi_a = sim.config.species[sim.particles[b.j].species_idx].electronegativity;
-            let chi_b = sim.config.species[sim.particles[b.i].species_idx].electronegativity;
-            let polar = ((chi_a - chi_b).abs() / 0.7).clamp(0.0, 1.0) as f32;
-            let color = [
-                0.42 + 0.24 * polar,
-                0.48 + 0.08 * polar,
-                0.56 - 0.16 * polar,
-            ];
-            let width = (0.055 + 0.075 * b.order) as f32;
+            let bond_hl = is_hl_atom(b.i) && is_hl_atom(b.j);
+            let (color, width, order_out) = if bond_hl {
+                ([0.36, 0.95, 1.0], (0.085 + 0.095 * b.order) as f32, 1.0)
+            } else if hl_active {
+                ([0.20, 0.25, 0.32], (0.038 + 0.045 * b.order) as f32, 0.10)
+            } else {
+                let chi_a = sim.config.species[sim.particles[b.j].species_idx].electronegativity;
+                let chi_b = sim.config.species[sim.particles[b.i].species_idx].electronegativity;
+                let polar = ((chi_a - chi_b).abs() / 0.7).clamp(0.0, 1.0) as f32;
+                (
+                    [0.42 + 0.24 * polar, 0.48 + 0.08 * polar, 0.56 - 0.16 * polar],
+                    (0.055 + 0.075 * b.order) as f32,
+                    b.order as f32,
+                )
+            };
             bonds_out.push(BondInstance3D {
                 a: [pa.x as f32, pa.y as f32, pa.z as f32],
                 b: [pb.x as f32, pb.y as f32, pb.z as f32],
                 width,
-                order: b.order as f32,
+                order: order_out,
                 color,
             });
         }

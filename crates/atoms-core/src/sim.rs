@@ -1231,8 +1231,8 @@ mod tests {
         let stored_before = locked.energy.internal;
         assert!(stored_before > 1.0);
 
-        // 2. Kick H hard enough to escape the well and break the bond
-        sim.kick_particle(0, -6.5);
+        // 2. Kick H hard enough to escape both the covalent well and the dipole attraction
+        sim.kick_particle(0, -8.2);
         sim.step_n(1_500);
         let after = sim.diagnostics();
 

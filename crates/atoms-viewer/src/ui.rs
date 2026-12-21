@@ -460,10 +460,11 @@ pub fn build_ui(
                             .on_hover_text("Smaller w = stricter exclusive bonds (S_N2 swaps only)")
                             .changed();
                         changed |= ui
-                            .add(egui::Slider::new(&mut sim.config.forces.elec_strength, 0.0..=8.0).text("Coulomb k_e"))
+                            .add(egui::Slider::new(&mut sim.config.forces.elec_strength, 0.0..=24.0).text("Coulomb k_e"))
+                            .on_hover_text("Dipole/partial-charge electrostatic strength (higher folds polar chains)")
                             .changed();
                         changed |= ui
-                            .add(egui::Slider::new(&mut sim.config.forces.charge_transfer, 0.0..=1.5).text("Charge xfer"))
+                            .add(egui::Slider::new(&mut sim.config.forces.charge_transfer, 0.0..=2.0).text("Charge xfer"))
                             .changed();
 
                         if changed {

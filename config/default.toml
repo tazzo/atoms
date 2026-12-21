@@ -25,8 +25,8 @@ valence_softness = 0.045
 enable_snap = true
 snap_damping = 0.94
 bond_lock_mult = 2.0
-elec_strength = 3.0
-charge_transfer = 0.55
+elec_strength = 12.0
+charge_transfer = 0.80
 elec_softening = 0.65
 elec_cutoff = 6.5
 

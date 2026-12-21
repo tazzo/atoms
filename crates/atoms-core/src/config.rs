@@ -125,8 +125,8 @@ impl Default for ForceConfig {
             enable_snap: default_enable_snap(),
             snap_damping: default_snap_damping(),
             bond_lock_mult: default_bond_lock_mult(),
-            elec_strength: 3.0,
-            charge_transfer: 0.55,
+            elec_strength: 12.0,
+            charge_transfer: 0.80,
             elec_softening: 0.65,
             elec_cutoff: 6.5,
         }

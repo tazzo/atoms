@@ -583,6 +583,7 @@ struct ShotOptions {
     select_atom: Option<SelectTarget>,
     panel_open: bool,
     show_ui: bool,
+    builder_open: bool,
     forces_open: bool,
     panel_scroll_y: Option<f32>,
     inspector_pos: Option<[f32; 2]>,
@@ -627,6 +628,10 @@ fn render_headless_screenshot(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut ui_state = UiState::new();
     ui_state.panel_open = opts.panel_open;
+    ui_state.builder_open = opts.builder_open;
+    if opts.builder_open {
+        ui_state.draft_config = Some(sim.config.clone());
+    }
     ui_state.forces_open = opts.forces_open;
     ui_state.panel_scroll_y = opts.panel_scroll_y;
     ui_state.inspector_pos = opts.inspector_pos;
@@ -866,6 +871,25 @@ impl App {
     }
 
     fn apply_pending_actions(&mut self) {
+        if let Some(cfg) = self.ui_state.pending_apply_config.take() {
+            match Simulation::new(cfg) {
+                Ok(mut new_sim) => {
+                    self.camera = Camera2D::new(new_sim.config.box_size);
+                    self.last_diag = new_sim.diagnostics();
+                    self.sim = new_sim;
+                    self.ui_state.selected_atom = None;
+                    self.ui_state.energy_history.clear();
+                    self.ui_state.push_energy(&self.last_diag);
+                    self.ui_state.clamp_species(self.sim.config.species.len());
+                    self.ui_state.status_message =
+                        Some(("Applied custom mixture!".into(), Instant::now()));
+                }
+                Err(e) => {
+                    self.ui_state.status_message =
+                        Some((format!("Invalid mix: {e}"), Instant::now()));
+                }
+            }
+        }
         if let Some(preset) = self.ui_state.pending_preset.take() {
             if let Some(cfg) = SimConfig::from_preset(preset) {
                 if let Ok(mut new_sim) = Simulation::new(cfg) {
@@ -1367,6 +1391,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut select_atom: Option<SelectTarget> = None;
     let mut panel_open = true;
     let mut show_ui = true;
+    let mut builder_open = false;
     let mut forces_open = false;
     let mut panel_scroll_y: Option<f32> = None;
     let mut inspector_pos: Option<[f32; 2]> = None;
@@ -1416,6 +1441,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             "--forces-open" => forces_open = true,
+            "--builder-open" => builder_open = true,
             "--scroll-panel" => panel_scroll_y = Some(args.next().ok_or("missing --scroll-panel value")?.parse()?),
             "--inspector-pos" => inspector_pos = Some(parse_pair_f32(&args.next().ok_or("missing --inspector-pos X,Y")?)?),
             "--color" => {
@@ -1457,12 +1483,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: atoms-viewer [--config path | --preset organic|simple|repulsion]\n                    \
+                    "Usage: atoms-viewer [--config path | --preset organic|simple|hc|repulsion]\n                    \
                      [--set key=value ...] [--species SYMBOL:k=v,... ...] [--dump-config out.toml]\n                    \
                      [--periodic] [--steps-per-frame K] [--list-keys]\n\
                      UI / Screenshot control:\n                    \
                      --headless [--steps N] --screenshot out.png [--size WxH]\n                    \
-                     [--panel open|closed | --no-ui] [--forces-open] [--scroll-panel Y]\n                    \
+                     [--panel open|closed | --no-ui] [--builder-open] [--forces-open] [--scroll-panel Y]\n                    \
                      [--color species|charge|speed] [--no-bonds] [--plot A,B] [--open-combo sp_a|sp_b]\n                    \
                      [--select ID|auto] [--inspector-pos X,Y] [--zoom F] [--pan X,Y | --focus-selected]\n                    \
                      [--kick ID,SPEED]"
@@ -1511,6 +1537,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 select_atom,
                 panel_open,
                 show_ui,
+                builder_open,
                 forces_open,
                 panel_scroll_y,
                 inspector_pos,
@@ -1533,6 +1560,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.sim.thermostat_temp = thermostat_temp;
     app.ui_state.steps_per_frame = steps_per_frame.max(1);
     app.ui_state.panel_open = panel_open;
+    app.ui_state.builder_open = builder_open;
+    if builder_open {
+        app.ui_state.draft_config = Some(app.sim.config.clone());
+    }
     app.ui_state.forces_open = forces_open;
     app.ui_state.panel_scroll_y = panel_scroll_y;
     app.ui_state.inspector_pos = inspector_pos;

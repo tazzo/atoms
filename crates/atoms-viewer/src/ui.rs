@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
 
 use atoms_core::force::{bare_pair_potential, effective_pair_potential, pair_bond_cutoff, pair_sigma};
-use atoms_core::{BoundaryMode, Diagnostics, Simulation};
+use atoms_core::{BoundaryMode, Diagnostics, SimConfig, Simulation, SpeciesConfig};
 use egui::{Color32, CornerRadius, Pos2, RichText, Stroke, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +23,10 @@ pub struct EnergySample {
 
 pub struct UiState {
     pub panel_open: bool,
+    pub builder_open: bool,
+    pub draft_config: Option<SimConfig>,
+    pub preset_name: String,
+    pub saved_presets: Vec<PathBuf>,
     pub forces_open: bool,
     pub panel_scroll_y: Option<f32>,
     pub inspector_pos: Option<[f32; 2]>,
@@ -33,6 +39,7 @@ pub struct UiState {
     pub steps_per_frame: u64,
     pub energy_history: VecDeque<EnergySample>,
     pub pending_preset: Option<&'static str>,
+    pub pending_apply_config: Option<SimConfig>,
     pub pending_reset: bool,
     pub pending_step_once: bool,
     pub pending_screenshot: bool,
@@ -45,6 +52,10 @@ impl UiState {
     pub fn new() -> Self {
         Self {
             panel_open: true,
+            builder_open: false,
+            draft_config: None,
+            preset_name: "custom-mix".into(),
+            saved_presets: list_saved_presets(),
             forces_open: false,
             panel_scroll_y: None,
             inspector_pos: None,
@@ -57,6 +68,7 @@ impl UiState {
             steps_per_frame: 4,
             energy_history: VecDeque::with_capacity(240),
             pending_preset: None,
+            pending_apply_config: None,
             pending_reset: false,
             pending_step_once: false,
             pending_screenshot: false,
@@ -64,6 +76,10 @@ impl UiState {
             pending_scale_vel: None,
             status_message: None,
         }
+    }
+
+    pub fn refresh_presets(&mut self) {
+        self.saved_presets = list_saved_presets();
     }
 
     pub fn push_energy(&mut self, d: &Diagnostics) {
@@ -182,14 +198,28 @@ pub fn build_ui(
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Preset:").weak());
-                        if ui.small_button("Organic (CHON)").clicked() {
+                        if ui.small_button("CHON").clicked() {
                             ui_state.pending_preset = Some("organic");
                         }
-                        if ui.small_button("Simple (H+O)").clicked() {
+                        if ui.small_button("H+O").on_hover_text("Water (2:1 H+O)").clicked() {
                             ui_state.pending_preset = Some("simple");
                         }
-                        if ui.small_button("Repulsion").clicked() {
+                        if ui.small_button("H+C").on_hover_text("Hydrocarbons (chains & branches)").clicked() {
+                            ui_state.pending_preset = Some("hc");
+                        }
+                        if ui.small_button("Rep.").on_hover_text("Repulsion only").clicked() {
                             ui_state.pending_preset = Some("repulsion");
+                        }
+                        if ui
+                            .small_button("Mix…")
+                            .on_hover_text("Open custom preset & species builder")
+                            .clicked()
+                        {
+                            ui_state.builder_open = !ui_state.builder_open;
+                            if ui_state.builder_open {
+                                ui_state.draft_config = Some(sim.config.clone());
+                                ui_state.refresh_presets();
+                            }
                         }
                     });
 
@@ -564,6 +594,224 @@ pub fn build_ui(
             }
         }
     }
+
+    // Floating Preset & Species Mix Builder Window
+    if ui_state.builder_open {
+        let mut open = true;
+        let draft = ui_state
+            .draft_config
+            .get_or_insert_with(|| sim.config.clone());
+        let mut apply_now = false;
+        let mut save_now = false;
+        let mut load_path: Option<PathBuf> = None;
+
+        egui::Window::new("Preset & Species Builder")
+            .open(&mut open)
+            .default_pos(Pos2::new(24.0, 24.0))
+            .default_width(470.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Template:").weak());
+                    if ui.small_button("CHON").clicked() {
+                        *draft = SimConfig::organic_soup();
+                    }
+                    if ui.small_button("H+O (Water)").clicked() {
+                        *draft = SimConfig::simple_bonding();
+                    }
+                    if ui.small_button("H+C (Chains)").clicked() {
+                        *draft = SimConfig::hydrocarbons();
+                    }
+                    if ui.small_button("Only O").clicked() {
+                        let mut c = SimConfig::simple_bonding();
+                        c.species[0].count = 0;
+                        c.species[1].count = 60;
+                        *draft = c;
+                    }
+                    if ui.small_button("Repulsion").clicked() {
+                        *draft = SimConfig::repulsion_only();
+                    }
+                });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Box L:");
+                    let mut side = draft.box_size[0];
+                    if ui.add(egui::DragValue::new(&mut side).speed(0.5).range(12.0..=80.0)).changed() {
+                        draft.box_size = [side, side, side];
+                    }
+                    ui.label("Speed:");
+                    ui.add(egui::DragValue::new(&mut draft.initial_speed).speed(0.05).range(0.0..=5.0));
+                    ui.label("Seed:");
+                    ui.add(egui::DragValue::new(&mut draft.seed).speed(1.0));
+                });
+
+                ui.add_space(4.0);
+                let mut remove_idx: Option<usize> = None;
+                egui::Grid::new("builder_species_grid")
+                    .striped(true)
+                    .num_columns(7)
+                    .spacing([6.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Col").small().weak());
+                        ui.label(RichText::new("Sym").small().weak());
+                        ui.label(RichText::new("Count").small().weak());
+                        ui.label(RichText::new("Mass").small().weak());
+                        ui.label(RichText::new("Val").small().weak());
+                        ui.label(RichText::new("χ").small().weak());
+                        ui.label("");
+                        ui.end_row();
+
+                        let can_delete = draft.species.len() > 1;
+                        for (idx, sp) in draft.species.iter_mut().enumerate() {
+                            let mut rgb = [
+                                (sp.color[0] * 255.0) as u8,
+                                (sp.color[1] * 255.0) as u8,
+                                (sp.color[2] * 255.0) as u8,
+                            ];
+                            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                sp.color = [
+                                    rgb[0] as f32 / 255.0,
+                                    rgb[1] as f32 / 255.0,
+                                    rgb[2] as f32 / 255.0,
+                                ];
+                            }
+                            ui.add(egui::TextEdit::singleline(&mut sp.symbol).desired_width(34.0));
+                            ui.add(egui::DragValue::new(&mut sp.count).speed(1.0).range(0..=400));
+                            ui.add(egui::DragValue::new(&mut sp.mass).speed(0.1).range(0.1..=20.0));
+                            ui.add(egui::DragValue::new(&mut sp.max_valence).speed(0.25).range(0.0..=8.0));
+                            ui.add(egui::DragValue::new(&mut sp.electronegativity).speed(0.02).range(0.0..=1.2));
+                            if can_delete && ui.small_button("Del").clicked() {
+                                remove_idx = Some(idx);
+                            } else {
+                                ui.label("");
+                            }
+                            ui.end_row();
+                        }
+                    });
+                if let Some(i) = remove_idx {
+                    draft.species.remove(i);
+                }
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.small_button("+ Add Species").clicked() {
+                        draft.species.push(SpeciesConfig {
+                            symbol: format!("X{}", draft.species.len() + 1),
+                            name: "Custom".into(),
+                            mass: 2.0,
+                            radius: 0.44,
+                            max_valence: 3.0,
+                            electronegativity: 0.60,
+                            color: [0.95, 0.78, 0.32],
+                            count: 20,
+                        });
+                    }
+                    ui.label(
+                        RichText::new(format!("Total: {} atoms", draft.total_particles()))
+                            .monospace()
+                            .small()
+                            .weak(),
+                    );
+                });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Name:");
+                    ui.add(egui::TextEdit::singleline(&mut ui_state.preset_name).desired_width(140.0));
+                    if ui.button("Save Preset").clicked() {
+                        save_now = true;
+                    }
+                    if ui.button(RichText::new("Apply & Reset").strong()).clicked() {
+                        apply_now = true;
+                    }
+                });
+
+                if !ui_state.saved_presets.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Saved:").small().weak());
+                        for path in &ui_state.saved_presets {
+                            let label = path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("preset");
+                            if ui.small_button(label).clicked() {
+                                load_path = Some(path.clone());
+                            }
+                        }
+                    });
+                }
+            });
+
+        if save_now {
+            let clean_name: String = ui_state
+                .preset_name
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            let fname = if clean_name.is_empty() { "custom".into() } else { clean_name };
+            let path = PathBuf::from(format!("presets/{fname}.toml"));
+            if let Some(cfg) = ui_state.draft_config.as_ref() {
+                match cfg.validate().map_err(|e| e.into()).and_then(|()| cfg.write_toml_file(&path)) {
+                    Ok(()) => {
+                        ui_state.status_message =
+                            Some((format!("Saved {}", path.display()), std::time::Instant::now()));
+                        ui_state.refresh_presets();
+                    }
+                    Err(e) => {
+                        ui_state.status_message =
+                            Some((format!("Save error: {e}"), std::time::Instant::now()));
+                    }
+                }
+            }
+        }
+        if let Some(path) = load_path {
+            match SimConfig::from_toml_file(&path) {
+                Ok(cfg) => {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        ui_state.preset_name = stem.to_string();
+                    }
+                    ui_state.draft_config = Some(cfg.clone());
+                    ui_state.pending_apply_config = Some(cfg);
+                    ui_state.status_message =
+                        Some((format!("Loaded {}", path.display()), std::time::Instant::now()));
+                }
+                Err(e) => {
+                    ui_state.status_message =
+                        Some((format!("Load error: {e}"), std::time::Instant::now()));
+                }
+            }
+        }
+        if apply_now {
+            if let Some(cfg) = ui_state.draft_config.clone() {
+                match cfg.validate() {
+                    Ok(()) => ui_state.pending_apply_config = Some(cfg),
+                    Err(e) => {
+                        ui_state.status_message =
+                            Some((format!("Invalid mix: {e}"), std::time::Instant::now()));
+                    }
+                }
+            }
+        }
+        if !open {
+            ui_state.builder_open = false;
+        }
+    }
+}
+
+fn list_saved_presets() -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir("presets") else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("toml"))
+        .collect();
+    out.sort();
+    out
 }
 
 fn draw_energy_chart(ui: &mut egui::Ui, history: &VecDeque<EnergySample>) {

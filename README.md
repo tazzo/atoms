@@ -54,9 +54,11 @@ cargo run --release -p atoms-viewer -- --headless --preset organic --steps 4000 
 
 ## Presets
 
-- `organic` (default, `config/default.toml`): 180 **CHON** atoms (`H×84`, `O×36`, `N×30`, `C×30`), strong bond wells (`D=5.5`), tight valence (`k=16`), cooler start (`v=0.55`, `dt=0.0025`). Pure NVE by default; use `❄ Cool`, `🔥 Heat`, or `Bath` (`--temp T`) to vent exothermic bonding heat explicitly.
-- `simple`: 140 atoms (`H×90`, `O×50`), two-species bonding and polarity.
+- `organic` (default, `config/default.toml`): 180 **CHON** atoms (`H×84`, `O×36`, `N×30`, `C×30`), strong bond wells (`D=8.0`), Pauling polarity + EN-EN weakening, snap-lock bonds.
+- `simple` (`water`): 150 atoms (`H×100`, `O×50`), 2:1 water stoichiometry.
+- `hc` (`hydrocarbons`): 134 atoms (`H×100`, `C×34`), chains, branches, and `CH4`/`C2H6`-style clusters.
 - `repulsion`: 100 identical atoms, smooth repulsion only (Prototype 1 baseline).
+- **Custom presets**: click **`Mix…`** inside the viewer (or `--builder-open`) to edit species counts/properties, add new elements, save to `presets/<name>.toml`, and reload anytime.
 
 ## Roadmap
 

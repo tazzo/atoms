@@ -289,11 +289,51 @@ impl SimConfig {
         }
     }
 
+    /// Two-species hydrocarbon sandbox (H=1 + C=4 for chains, branches, and rings).
+    pub fn hydrocarbons() -> Self {
+        Self {
+            dimension: 2,
+            seed: 13,
+            box_size: [34.0, 34.0, 34.0],
+            dt: 0.0016,
+            initial_speed: 0.75,
+            boundary: BoundaryMode::SoftWalls,
+            wall: WallConfig {
+                epsilon: 24.0,
+                cutoff: 1.1,
+            },
+            forces: ForceConfig::default(),
+            species: vec![
+                SpeciesConfig {
+                    symbol: "H".into(),
+                    name: "Hydrogen (1-bond)".into(),
+                    mass: 1.0,
+                    radius: 0.36,
+                    max_valence: 1.0,
+                    electronegativity: 0.20,
+                    color: [0.68, 0.88, 0.98],
+                    count: 100,
+                },
+                SpeciesConfig {
+                    symbol: "C".into(),
+                    name: "Carbon (4-bond)".into(),
+                    mass: 2.0,
+                    radius: 0.47,
+                    max_valence: 4.0,
+                    electronegativity: 0.50,
+                    color: [0.34, 0.82, 0.62],
+                    count: 34,
+                },
+            ],
+        }
+    }
+
     pub fn from_preset(name: &str) -> Option<Self> {
         match name {
             "repulsion" | "repulsion_only" => Some(Self::repulsion_only()),
-            "simple" | "simple_bonding" => Some(Self::simple_bonding()),
-            "organic" | "organic_soup" => Some(Self::organic_soup()),
+            "simple" | "simple_bonding" | "water" => Some(Self::simple_bonding()),
+            "hc" | "hydrocarbons" => Some(Self::hydrocarbons()),
+            "organic" | "organic_soup" | "chon" => Some(Self::organic_soup()),
             _ => None,
         }
     }

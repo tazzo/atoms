@@ -427,12 +427,14 @@ fn fill_instances(
 
         atoms_out.push(AtomInstance {
             pos: [p.pos.x as f32, p.pos.y as f32],
-            radius: if is_hl { visual_radius * 1.15 } else { visual_radius },
+            radius: visual_radius,
             selected: sel_flag,
             color,
             charge_norm: (p.charge as f32 * 2.0).clamp(-1.0, 1.0),
         });
     }
+    // Draw dimmed atoms first in 2D so bright highlighted molecules sit cleanly on top.
+    atoms_out.sort_by_key(|a| a.selected >= -0.5);
 
     if ui_state.show_bonds {
         let lx = sim.config.box_size[0];
@@ -448,14 +450,22 @@ fn fill_instances(
                 continue;
             }
             let bond_hl = is_hl_atom(b.i) && is_hl_atom(b.j);
+            let chi_a = sim.config.species[sim.particles[b.j].species_idx].electronegativity;
+            let chi_b = sim.config.species[sim.particles[b.i].species_idx].electronegativity;
+            let polar = ((chi_a - chi_b).abs() / 0.7).clamp(0.0, 1.0) as f32;
             let (color, width, order_out) = if bond_hl {
-                ([0.36, 0.95, 1.0], (0.075 + 0.095 * b.order) as f32, 1.0)
+                (
+                    [
+                        (0.56 + 0.28 * polar).min(1.0),
+                        (0.64 + 0.12 * polar).min(1.0),
+                        (0.74 - 0.12 * polar).clamp(0.0, 1.0),
+                    ],
+                    (0.056 + 0.075 * b.order) as f32,
+                    b.order as f32,
+                )
             } else if hl_active {
-                ([0.20, 0.25, 0.32], (0.035 + 0.042 * b.order) as f32, 0.14)
+                ([0.42, 0.46, 0.52], (0.040 + 0.048 * b.order) as f32, -(b.order as f32))
             } else {
-                let chi_a = sim.config.species[sim.particles[b.j].species_idx].electronegativity;
-                let chi_b = sim.config.species[sim.particles[b.i].species_idx].electronegativity;
-                let polar = ((chi_a - chi_b).abs() / 0.7).clamp(0.0, 1.0) as f32;
                 // Neutral muted slate-gray (nonpolar) to subtle warm bronze (polar)
                 // so vibrant CPK atoms always pop clearly in front of bond sticks.
                 (

@@ -71,7 +71,9 @@ fn vs_bond(@builtin(vertex_index) vid: u32, inst: BondInstance) -> BondOut {
     var out: BondOut;
     out.clip_pos = world_to_clip(world);
     out.color = inst.color;
-    out.alpha = (0.45 + 0.55 * clamp(inst.order, 0.0, 1.0));
+    let is_dim_bond = inst.order < 0.0;
+    let eff_order = abs(inst.order);
+    out.alpha = select(0.45 + 0.55 * clamp(eff_order, 0.0, 1.0), 0.16, is_dim_bond);
     // Pass SIGNED v_edge so the GPU interpolates through 0.0 at the stick centerline!
     out.v_edge = c.y;
     return out;
@@ -112,8 +114,10 @@ fn vs_atom(@builtin(vertex_index) vid: u32, inst: AtomInstance) -> AtomOut {
         vec2<f32>(-1.0,  1.0),
     );
     let local = corners[vid];
-    // Expand quad slightly so selection halo / glow fits cleanly.
-    let quad_scale = inst.radius * (1.0 + select(0.18, 0.85, inst.selected > 0.5));
+    // Only expand quad for single-atom Inspector selection ring (1.0 or 3.0),
+    // NOT for molecule formula highlight (2.0).
+    let is_inspector = (inst.selected > 0.5 && inst.selected < 1.5) || inst.selected >= 2.5;
+    let quad_scale = inst.radius * (1.0 + select(0.18, 0.48, is_inspector));
     let world = inst.pos + local * quad_scale;
 
     var out: AtomOut;
@@ -129,27 +133,14 @@ fn vs_atom(@builtin(vertex_index) vid: u32, inst: AtomInstance) -> AtomOut {
 fn fs_atom(in: AtomOut) -> @location(0) vec4<f32> {
     let d = length(in.local);
 
-    // Selection ring (1.0 = gold inspector) and/or molecule highlight halo (>= 1.5 = cyan beacon)
-    if (in.selected > 0.5 && d > 1.03) {
-        if (in.selected >= 1.5) {
-            let core_ring = 1.0 - smoothstep(0.0, 0.17, abs(d - 1.38));
-            let soft_glow = (1.0 - smoothstep(1.03, 1.82, d)) * 0.42;
-            let a = max(core_ring * 0.96, soft_glow);
-            if (a <= 0.01) {
-                discard;
-            }
-            let halo_col = select(
-                vec3<f32>(0.08, 0.88, 1.0),
-                vec3<f32>(1.0, 0.84, 0.20),
-                in.selected >= 2.5,
-            );
-            return vec4<f32>(halo_col, a);
-        }
-        let ring = 1.0 - smoothstep(0.0, 0.16, abs(d - 1.32));
+    // Thin gold ring ONLY for the single atom open in the Inspector.
+    let is_inspector = (in.selected > 0.5 && in.selected < 1.5) || in.selected >= 2.5;
+    if (is_inspector && d > 1.03) {
+        let ring = 1.0 - smoothstep(0.0, 0.14, abs(d - 1.28));
         if (ring <= 0.01) {
             discard;
         }
-        return vec4<f32>(1.0, 0.90, 0.35, ring * 0.95);
+        return vec4<f32>(1.0, 0.90, 0.35, ring * 0.92);
     }
 
     if (d > 1.0) {
@@ -158,11 +149,15 @@ fn fs_atom(in: AtomOut) -> @location(0) vec4<f32> {
 
     let alpha = 1.0 - smoothstep(0.84, 1.0, d);
 
+    let is_dim = in.selected < -0.5;
+    let is_hl = in.selected >= 1.5;
+
     // Soft sphere lighting
     let z = sqrt(max(0.0, 1.0 - d * d));
     let n = vec3<f32>(in.local.x, in.local.y, z);
     let light = normalize(vec3<f32>(-0.35, 0.45, 0.82));
-    let diffuse = 0.44 + 0.56 * max(0.0, dot(n, light));
+    let ndl = max(0.0, dot(n, light));
+    let diffuse = select(0.44 + 0.56 * ndl, 0.58 + 0.58 * ndl, is_hl);
     let spec = pow(max(0.0, dot(n, normalize(vec3<f32>(-0.25, 0.35, 0.90)))), 18.0) * 0.28;
 
     // Subtle colored rim encoding partial charge (+ warm / - cool)
@@ -170,17 +165,14 @@ fn fs_atom(in: AtomOut) -> @location(0) vec4<f32> {
     let rim_mask = smoothstep(0.62, 0.98, d) * abs(q);
     let q_color = select(vec3<f32>(0.25, 0.65, 1.0), vec3<f32>(1.0, 0.42, 0.28), q > 0.0);
 
-    let is_dim = in.selected < -0.5;
-    let is_hl = in.selected >= 1.5;
-    let shaded = in.color * diffuse + vec3<f32>(spec * select(1.0, 0.12, is_dim));
-    var final_rgb = mix(shaded, q_color, rim_mask * select(0.55, 0.12, is_dim));
+    let shaded = in.color * diffuse + vec3<f32>(spec * select(1.0, 1.30, is_hl));
+    var final_rgb = mix(shaded, q_color, rim_mask * select(0.55, 0.0, is_dim));
     var out_alpha = alpha;
     if (is_dim) {
-        final_rgb = final_rgb * 0.24;
-        out_alpha = alpha * 0.42;
-    } else if (is_hl) {
-        let cyan_rim = smoothstep(0.68, 1.0, d);
-        final_rgb = mix(final_rgb, vec3<f32>(0.15, 0.94, 1.0), cyan_rim * 0.42);
+        let luma = dot(in.color, vec3<f32>(0.299, 0.587, 0.114));
+        let ghost = mix(in.color, vec3<f32>(luma * 0.72 + 0.20, luma * 0.75 + 0.21, luma * 0.82 + 0.24), 0.82);
+        final_rgb = ghost * (0.55 + 0.45 * ndl);
+        out_alpha = alpha * 0.24;
     }
     return vec4<f32>(final_rgb, out_alpha);
 }

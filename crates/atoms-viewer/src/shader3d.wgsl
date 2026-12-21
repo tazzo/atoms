@@ -119,9 +119,11 @@ fn vs_bond3d(@builtin(vertex_index) vid: u32, inst: BondInstance3D) -> BondOut3D
     var out: BondOut3D;
     out.clip_pos = u.view_proj * vec4<f32>(world, 1.0);
     out.color = inst.color;
-    out.alpha = 0.50 + 0.50 * clamp(inst.order, 0.0, 1.0);
+    let is_dim_bond = inst.order < 0.0;
+    let eff_order = abs(inst.order);
+    out.alpha = select(0.50 + 0.50 * clamp(eff_order, 0.0, 1.0), 0.14, is_dim_bond);
     out.v_edge = c.y;
-    out.depth_fade = clamp(1.15 - 0.55 * (dist / max_d), 0.55, 1.0);
+    out.depth_fade = select(clamp(1.15 - 0.55 * (dist / max_d), 0.55, 1.0), 0.90, is_dim_bond);
     return out;
 }
 
@@ -178,7 +180,10 @@ fn vs_atom3d(@builtin(vertex_index) vid: u32, inst: AtomInstance3D) -> AtomOut3D
         vec2<f32>(-1.0,  1.0),
     );
     let local = corners[vid];
-    let expand = select(1.06, 1.85, inst.selected > 0.5);
+    // Only expand quad for single-atom Inspector selection ring (1.0 or 3.0),
+    // NOT for molecule formula highlight (2.0) — keep highlighted molecules crisp & halo-free.
+    let is_inspector = (inst.selected > 0.5 && inst.selected < 1.5) || inst.selected >= 2.5;
+    let expand = select(1.06, 1.48, is_inspector);
     let r_quad = inst.radius * expand;
     let world = inst.pos + (u.cam_right.xyz * local.x + u.cam_up.xyz * local.y) * r_quad;
 
@@ -198,30 +203,14 @@ fn fs_atom3d(in: AtomOut3D) -> FragOut3D {
     let d = length(in.local);
     var out: FragOut3D;
 
-    // Selection ring (1.0 = gold inspector) and/or molecule highlight halo (>= 1.5 = cyan beacon)
-    if (in.selected > 0.5 && d > 1.02) {
-        if (in.selected >= 1.5) {
-            let core_ring = 1.0 - smoothstep(0.0, 0.17, abs(d - 1.38));
-            let soft_glow = (1.0 - smoothstep(1.02, 1.82, d)) * 0.42;
-            let a = max(core_ring * 0.96, soft_glow);
-            if (a <= 0.01) {
-                discard;
-            }
-            let halo_col = select(
-                vec3<f32>(0.06, 0.84, 1.0),
-                vec3<f32>(1.0, 0.82, 0.16),
-                in.selected >= 2.5,
-            );
-            out.color = vec4<f32>(halo_col, a);
-            // X-ray beacon depth so highlighted molecules stay easy to spot even behind other atoms!
-            out.depth = 0.0002;
-            return out;
-        }
-        let ring = 1.0 - smoothstep(0.0, 0.14, abs(d - 1.32));
+    // Thin gold ring ONLY for the single atom open in the Inspector (no halo on formula highlight).
+    let is_inspector = (in.selected > 0.5 && in.selected < 1.5) || in.selected >= 2.5;
+    if (is_inspector && d > 1.02) {
+        let ring = 1.0 - smoothstep(0.0, 0.12, abs(d - 1.28));
         if (ring <= 0.01) {
             discard;
         }
-        out.color = vec4<f32>(1.0, 0.90, 0.35, ring * 0.95);
+        out.color = vec4<f32>(1.0, 0.90, 0.35, ring * 0.92);
         out.depth = in.clip_pos.z;
         return out;
     }
@@ -238,34 +227,38 @@ fn fs_atom3d(in: AtomOut3D) -> FragOut3D {
     let surf_clip = u.view_proj * vec4<f32>(surf_world, 1.0);
     out.depth = surf_clip.z / surf_clip.w;
 
+    let is_hl = in.selected >= 1.5;
+    let is_dim = in.selected < -0.5;
+
     // Key light from camera upper-left + soft fill + rim
     let light_dir = normalize(u.cam_up.xyz * 0.65 - u.cam_right.xyz * 0.45 + view_fwd * 0.72);
-    let diffuse = 0.20 + 0.80 * max(0.0, dot(n_world, light_dir));
+    let ndl = max(0.0, dot(n_world, light_dir));
+    let diffuse = select(0.20 + 0.80 * ndl, 0.34 + 0.78 * ndl, is_hl);
     let half_v = normalize(light_dir + view_fwd);
     let spec = pow(max(0.0, dot(n_world, half_v)), 28.0) * 0.38;
 
     // Subtle distance atmospheric fade for crisp 3D depth perception
     let dist = length(u.cam_pos.xyz - in.world_center);
     let max_d = max(u.box_size.x * 3.0, 1.0);
-    let is_hl = in.selected >= 1.5;
-    let is_dim = in.selected < -0.5;
-    let depth_fade = select(clamp(1.12 - 0.34 * (dist / max_d), 0.72, 1.0), 1.08, is_hl);
+    let depth_fade = select(clamp(1.12 - 0.34 * (dist / max_d), 0.72, 1.0), 1.14, is_hl);
 
-    // Subtle charge rim tint
+    // Subtle charge rim tint (disabled on dimmed ghost atoms so they stay clean cool grey)
     let q = clamp(in.charge_norm, -1.0, 1.0);
     let rim_mask = smoothstep(0.62, 0.98, d) * abs(q);
     let q_color = srgb_to_linear(select(vec3<f32>(0.25, 0.65, 1.0), vec3<f32>(1.0, 0.42, 0.28), q > 0.0));
 
     let base_col = srgb_to_linear(in.color);
-    let spec_mul = select(select(1.0, 1.25, is_hl), 0.06, is_dim);
+    let spec_mul = select(select(1.0, 1.35, is_hl), 0.14, is_dim);
     let shaded = (base_col * diffuse + vec3<f32>(spec * spec_mul)) * depth_fade;
-    var rgb = mix(shaded, q_color, rim_mask * select(0.38, 0.06, is_dim));
+    var rgb = mix(shaded, q_color, rim_mask * select(0.38, 0.0, is_dim));
+    var out_alpha = 1.0;
     if (is_dim) {
-        rgb = rgb * 0.16 + vec3<f32>(0.008, 0.011, 0.018);
-    } else if (is_hl) {
-        let cyan_rim = smoothstep(0.68, 1.0, d);
-        rgb = mix(rgb, vec3<f32>(0.10, 0.90, 1.0), cyan_rim * 0.45);
+        // Desaturated translucent grey glass so highlighted molecules behind stay sharp & readable.
+        let luma = dot(base_col, vec3<f32>(0.299, 0.587, 0.114));
+        let ghost_base = mix(base_col, vec3<f32>(luma * 0.75 + 0.10, luma * 0.78 + 0.11, luma * 0.85 + 0.13), 0.84);
+        rgb = ghost_base * (0.38 + 0.55 * ndl) + vec3<f32>(spec * 0.18);
+        out_alpha = 0.22;
     }
-    out.color = vec4<f32>(rgb, 1.0);
+    out.color = vec4<f32>(rgb, out_alpha);
     return out;
 }

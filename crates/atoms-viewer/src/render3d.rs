@@ -135,7 +135,11 @@ pub struct WorldRenderer3D {
     cube_pipeline: wgpu::RenderPipeline,
     floor_pipeline: wgpu::RenderPipeline,
     bond_pipeline: wgpu::RenderPipeline,
+    bond_ghost_pipeline: wgpu::RenderPipeline,
     atom_pipeline: wgpu::RenderPipeline,
+    atom_ghost_pipeline: wgpu::RenderPipeline,
+    fg_atom_count: u32,
+    fg_bond_count: u32,
     depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
     depth_size: (u32, u32),
@@ -253,23 +257,25 @@ impl WorldRenderer3D {
             cache: None,
         });
 
+        let bond_layout_desc = [wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<BondInstance3D>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32x3,
+                2 => Float32,
+                3 => Float32,
+                4 => Float32x3,
+            ],
+        }];
+
         let bond_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("bond3d-pipeline"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_bond3d"),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<BondInstance3D>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x3,
-                        1 => Float32x3,
-                        2 => Float32,
-                        3 => Float32,
-                        4 => Float32x3,
-                    ],
-                }],
+                buffers: &bond_layout_desc,
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -289,23 +295,51 @@ impl WorldRenderer3D {
             cache: None,
         });
 
+        let bond_ghost_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("bond3d-ghost-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_bond3d"),
+                buffers: &bond_layout_desc,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_bond3d"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: depth_state(false),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let atom_layout_desc = [wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<AtomInstance3D>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32,
+                2 => Float32,
+                3 => Float32x3,
+                4 => Float32,
+            ],
+        }];
+
         let atom_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("atom3d-pipeline"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_atom3d"),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<AtomInstance3D>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x3,
-                        1 => Float32,
-                        2 => Float32,
-                        3 => Float32x3,
-                        4 => Float32,
-                    ],
-                }],
+                buffers: &atom_layout_desc,
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -320,6 +354,32 @@ impl WorldRenderer3D {
             }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: depth_state(true),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let atom_ghost_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("atom3d-ghost-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_atom3d"),
+                buffers: &atom_layout_desc,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_atom3d"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: depth_state(false),
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
@@ -353,7 +413,11 @@ impl WorldRenderer3D {
             cube_pipeline,
             floor_pipeline,
             bond_pipeline,
+            bond_ghost_pipeline,
             atom_pipeline,
+            atom_ghost_pipeline,
+            fg_atom_count: 0,
+            fg_bond_count: 0,
             depth_tex,
             depth_view,
             depth_size: (width.max(1), height.max(1)),
@@ -392,6 +456,7 @@ impl WorldRenderer3D {
         if !atoms.is_empty() {
             queue.write_buffer(&self.atom_buf, 0, bytemuck::cast_slice(atoms));
         }
+        self.fg_atom_count = atoms.iter().take_while(|a| a.selected >= -0.5).count() as u32;
 
         if bonds.len() > self.bond_capacity {
             self.bond_capacity = bonds.len().next_power_of_two();
@@ -405,6 +470,7 @@ impl WorldRenderer3D {
         if !bonds.is_empty() {
             queue.write_buffer(&self.bond_buf, 0, bytemuck::cast_slice(bonds));
         }
+        self.fg_bond_count = bonds.iter().take_while(|b| b.order >= 0.0).count() as u32;
     }
 
     pub fn encode(
@@ -454,17 +520,31 @@ impl WorldRenderer3D {
         pass.set_pipeline(&self.cube_pipeline);
         pass.draw(0..24, 0..1);
 
-        // Atoms first (writes exact sphere depth!), then bonds (occluded cleanly inside spheres!)
-        if atom_count > 0 {
+        // 1. Opaque foreground/highlighted atoms & bonds first (exact 3D depth occlusion).
+        let fg_atoms = self.fg_atom_count.min(atom_count);
+        let fg_bonds = self.fg_bond_count.min(bond_count);
+        if fg_atoms > 0 {
             pass.set_pipeline(&self.atom_pipeline);
             pass.set_vertex_buffer(0, self.atom_buf.slice(..));
-            pass.draw(0..6, 0..atom_count);
+            pass.draw(0..6, 0..fg_atoms);
         }
-
-        if bond_count > 0 {
+        if fg_bonds > 0 {
             pass.set_pipeline(&self.bond_pipeline);
             pass.set_vertex_buffer(0, self.bond_buf.slice(..));
-            pass.draw(0..6, 0..bond_count);
+            pass.draw(0..6, 0..fg_bonds);
+        }
+
+        // 2. Dimmed non-highlighted atoms & bonds as translucent grey glass (depth_write=false):
+        //    occluded cleanly behind highlighted molecules, transparent when in front of them!
+        if fg_atoms < atom_count {
+            pass.set_pipeline(&self.atom_ghost_pipeline);
+            pass.set_vertex_buffer(0, self.atom_buf.slice(..));
+            pass.draw(0..6, fg_atoms..atom_count);
+        }
+        if fg_bonds < bond_count {
+            pass.set_pipeline(&self.bond_ghost_pipeline);
+            pass.set_vertex_buffer(0, self.bond_buf.slice(..));
+            pass.draw(0..6, fg_bonds..bond_count);
         }
     }
 }
@@ -510,12 +590,14 @@ pub fn fill_instances_3d(
 
         atoms_out.push(AtomInstance3D {
             pos: [p.pos.x as f32, p.pos.y as f32, p.pos.z as f32],
-            radius: if is_hl { visual_radius * 1.12 } else { visual_radius },
+            radius: visual_radius,
             selected: sel_flag,
             color,
             charge_norm: (p.charge as f32 * 2.0).clamp(-1.0, 1.0),
         });
     }
+    // Partition so opaque foreground/highlighted atoms come first and dimmed ghosts follow.
+    atoms_out.sort_by_key(|a| a.selected < -0.5);
 
     if ui_state.show_bonds {
         let lx = sim.config.box_size[0];
@@ -534,14 +616,24 @@ pub fn fill_instances_3d(
                 continue;
             }
             let bond_hl = is_hl_atom(b.i) && is_hl_atom(b.j);
+            let chi_a = sim.config.species[sim.particles[b.j].species_idx].electronegativity;
+            let chi_b = sim.config.species[sim.particles[b.i].species_idx].electronegativity;
+            let polar = ((chi_a - chi_b).abs() / 0.7).clamp(0.0, 1.0) as f32;
             let (color, width, order_out) = if bond_hl {
-                ([0.36, 0.95, 1.0], (0.085 + 0.095 * b.order) as f32, 1.0)
+                // Keep natural chemical bond color, crisp and bright (no neon cyan smear).
+                (
+                    [
+                        (0.56 + 0.28 * polar).min(1.0),
+                        (0.64 + 0.12 * polar).min(1.0),
+                        (0.74 - 0.12 * polar).clamp(0.0, 1.0),
+                    ],
+                    (0.062 + 0.080 * b.order) as f32,
+                    b.order as f32,
+                )
             } else if hl_active {
-                ([0.20, 0.25, 0.32], (0.038 + 0.045 * b.order) as f32, 0.10)
+                // Negative order encodes translucent ghost bond for depth_write=false pass.
+                ([0.42, 0.46, 0.52], (0.045 + 0.055 * b.order) as f32, -(b.order as f32))
             } else {
-                let chi_a = sim.config.species[sim.particles[b.j].species_idx].electronegativity;
-                let chi_b = sim.config.species[sim.particles[b.i].species_idx].electronegativity;
-                let polar = ((chi_a - chi_b).abs() / 0.7).clamp(0.0, 1.0) as f32;
                 (
                     [0.42 + 0.24 * polar, 0.48 + 0.08 * polar, 0.56 - 0.16 * polar],
                     (0.055 + 0.075 * b.order) as f32,
@@ -582,6 +674,8 @@ pub fn fill_instances_3d(
                 });
             }
         }
+        // Partition so opaque foreground/highlighted bonds come first and dimmed ghosts follow.
+        bonds_out.sort_by_key(|b| b.order < 0.0);
     }
 }
 

@@ -41,7 +41,12 @@ impl Hasher for FxHasher {
 
 pub type BondMap = HashMap<(usize, usize), LockedBond, FxBuildHasher>;
 
-use crate::angles::angular_spring_triplet;
+use crate::angles::{angular_spring_triplet, dihedral_planarity_quad};
+
+/// Per-quad dihedral planarity stiffness applied only to locked double bonds (`multiplicity >= 2`).
+/// Uses the singularity-free `sin²θ₁ sin²θ₂ sin²φ` kernel (at 120°, `sin⁴(120°) = 0.5625`,
+/// so `4 × 6.0 × 0.5625 = 13.5` effective rotational barrier on `C=C`).
+const DOUBLE_BOND_TORSION_K: f64 = 6.0;
 use crate::cell_list::CellList;
 use crate::config::{BoundaryMode, SimConfig};
 use crate::force::{
@@ -607,6 +612,9 @@ impl Simulation {
                                 d_ang += atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, b.j, true)
                                     - atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, b.j, false);
                             }
+                            if !is_2d {
+                                d_ang += double_bond_torsion_energy_raw(&self.adj_scratch, b.i, b.j, DOUBLE_BOND_TORSION_K);
+                            }
                         }
                         if lb.stored + pi_gain >= d_ang {
                             let new_stored = lb.stored + pi_gain - d_ang;
@@ -757,6 +765,9 @@ impl Simulation {
                         d_ang += atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, j, false)
                             - atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, j, true);
                     }
+                    if !is_2d {
+                        d_ang -= double_bond_torsion_energy_raw(&self.adj_scratch, i, j, DOUBLE_BOND_TORSION_K);
+                    }
                 }
                 let total_cost = pi_cost + d_ang;
                 if let Some(lb) = self.locked_bonds.get_mut(&key) {
@@ -816,6 +827,9 @@ impl Simulation {
                 if dbl_count[j] == 1 {
                     d_ang += atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, j, false)
                         - atom_angle_energy_raw(&self.config, &self.particles, &self.adj_scratch, j, true);
+                }
+                if !is_2d {
+                    d_ang -= double_bond_torsion_energy_raw(&self.adj_scratch, i, j, DOUBLE_BOND_TORSION_K);
                 }
                 dbl_count[i] = dbl_count[i].saturating_sub(1);
                 dbl_count[j] = dbl_count[j].saturating_sub(1);
@@ -1366,7 +1380,7 @@ impl Simulation {
                     continue;
                 }
                 let (target_deg, k_theta) = if has_double[j] && sp.allow_double_bond {
-                    (120.0_f64, sp.angle_stiffness.max(6.0))
+                    (120.0_f64, sp.angle_stiffness.max(14.0))
                 } else {
                     (sp.preferred_angle_deg, sp.angle_stiffness)
                 };
@@ -1386,6 +1400,51 @@ impl Simulation {
                             self.particles[i].acc += f_i * inv_mi;
                             self.particles[k].acc += f_k * inv_mk;
                             self.particles[j].acc -= (f_i + f_k) * inv_mj;
+                        }
+                    }
+                }
+            }
+
+            // 4-body planarity / torsion lock on locked double bonds (`multiplicity >= 2`) in 3D:
+            // keeps C=C / aromatic rings rigidly planar while leaving single bonds free to rotate.
+            if !is_2d && forces.enable_double_bonds {
+                for (&(j, k), &lb) in &self.locked_bonds {
+                    if lb.multiplicity < 2 {
+                        continue;
+                    }
+                    let nbs_j = &self.adj_scratch[j];
+                    let nbs_k = &self.adj_scratch[k];
+                    if nbs_j.len() < 2 || nbs_k.len() < 2 {
+                        continue;
+                    }
+                    let Some(&(_, r_jk, len_jk, b_jk, db_jk)) = nbs_j.iter().find(|x| x.0 == k) else {
+                        continue;
+                    };
+                    let inv_mj = 1.0 / self.particles[j].mass;
+                    let inv_mk = 1.0 / self.particles[k].mass;
+                    for &(i, r_ji, len_ji, b_ji, db_ji) in nbs_j {
+                        if i == k {
+                            continue;
+                        }
+                        let inv_mi = 1.0 / self.particles[i].mass;
+                        for &(l, r_kl, len_kl, b_kl, db_kl) in nbs_k {
+                            if l == j || l == i {
+                                continue;
+                            }
+                            let (e_t, f_i, f_j, f_k, f_l) = dihedral_planarity_quad(
+                                r_ji, len_ji, b_ji, db_ji,
+                                r_jk, len_jk, b_jk, db_jk,
+                                r_kl, len_kl, b_kl, db_kl,
+                                DOUBLE_BOND_TORSION_K,
+                            );
+                            if e_t != 0.0 || f_i.norm_sq() > 0.0 || f_l.norm_sq() > 0.0 {
+                                pe_angle += e_t;
+                                let inv_ml = 1.0 / self.particles[l].mass;
+                                self.particles[i].acc += f_i * inv_mi;
+                                self.particles[j].acc += f_j * inv_mj;
+                                self.particles[k].acc += f_k * inv_mk;
+                                self.particles[l].acc += f_l * inv_ml;
+                            }
                         }
                     }
                 }
@@ -1933,7 +1992,7 @@ fn atom_angle_energy_raw(
         return 0.0;
     }
     let (target_deg, k_theta) = if has_double_j {
-        (120.0_f64, sp.angle_stiffness.max(6.0))
+        (120.0_f64, sp.angle_stiffness.max(14.0))
     } else {
         (sp.preferred_angle_deg, sp.angle_stiffness)
     };
@@ -1947,6 +2006,41 @@ fn atom_angle_energy_raw(
                 r_i, len_i, b_i, db_i, r_k, len_k, b_k, db_k, k_theta, cos_target,
             );
             total += e_a;
+        }
+    }
+    total
+}
+
+fn double_bond_torsion_energy_raw(
+    adj_scratch: &[Vec<(usize, Vec3, f64, f64, f64)>],
+    j: usize,
+    k: usize,
+    k_phi: f64,
+) -> f64 {
+    let nbs_j = &adj_scratch[j];
+    let nbs_k = &adj_scratch[k];
+    if nbs_j.len() < 2 || nbs_k.len() < 2 {
+        return 0.0;
+    }
+    let Some(&(_, r_jk, len_jk, b_jk, db_jk)) = nbs_j.iter().find(|x| x.0 == k) else {
+        return 0.0;
+    };
+    let mut total = 0.0;
+    for &(i, r_ji, len_ji, b_ji, db_ji) in nbs_j {
+        if i == k {
+            continue;
+        }
+        for &(l, r_kl, len_kl, b_kl, db_kl) in nbs_k {
+            if l == j || l == i {
+                continue;
+            }
+            let (e_t, _, _, _, _) = dihedral_planarity_quad(
+                r_ji, len_ji, b_ji, db_ji,
+                r_jk, len_jk, b_jk, db_jk,
+                r_kl, len_kl, b_kl, db_kl,
+                k_phi,
+            );
+            total += e_t;
         }
     }
     total

@@ -325,6 +325,9 @@ impl Simulation {
         let box_size = self.config.box_size;
         for &(a, b, order) in spawned_bonds {
             let (i, j) = if a < b { (a, b) } else { (b, a) };
+            if i >= self.particles.len() || j >= self.particles.len() || i == j {
+                continue;
+            }
             let mult = if order >= 2
                 && self.config.forces.enable_double_bonds
                 && self.config.species[self.particles[i].species_idx].allow_double_bond
@@ -345,6 +348,9 @@ impl Simulation {
         // Evaluate bond orders once so every spawned bond banks its exact latch energy.
         for &(a, b, _) in spawned_bonds {
             let (i, j) = if a < b { (a, b) } else { (b, a) };
+            if i >= self.particles.len() || j >= self.particles.len() || i == j {
+                continue;
+            }
             let mut delta = self.particles[i].pos - self.particles[j].pos;
             if is_periodic {
                 delta.x = min_image(delta.x, box_size[0]);
@@ -1550,9 +1556,10 @@ fn spawn_particles(config: &SimConfig, rng: &mut Rng) -> (Vec<Particle>, Vec<(us
                 Vec3::new(speed * st * phi.cos(), speed * st * phi.sin(), speed * ct)
             };
 
-            let base_idx = particles.len();
+            let mut local_to_global: Vec<Option<usize>> = Vec::with_capacity(tpl.atoms.len());
             for a in &tpl.atoms {
                 let Some(sp_idx) = config.species.iter().position(|s| s.symbol == a.symbol) else {
+                    local_to_global.push(None);
                     continue;
                 };
                 let sp = &config.species[sp_idx];
@@ -1569,6 +1576,7 @@ fn spawn_particles(config: &SimConfig, rng: &mut Rng) -> (Vec<Particle>, Vec<(us
                     let z2 = y1 * sin_p + z0 * cp;
                     (x1, y2, z2)
                 };
+                let g_idx = particles.len();
                 particles.push(Particle {
                     pos: Vec3::new(center.x + rx, center.y + ry, if is_2d { 0.0 } else { center.z + rz }),
                     vel: mol_vel,
@@ -1580,9 +1588,15 @@ fn spawn_particles(config: &SimConfig, rng: &mut Rng) -> (Vec<Particle>, Vec<(us
                     charge: 0.0,
                     elec_potential: 0.0,
                 });
+                local_to_global.push(Some(g_idx));
             }
             for b in &tpl.bonds {
-                spawned_bonds.push((base_idx + b.a, base_idx + b.b, b.order));
+                if let (Some(ia), Some(ib)) = (
+                    local_to_global.get(b.a).copied().flatten(),
+                    local_to_global.get(b.b).copied().flatten(),
+                ) {
+                    spawned_bonds.push((ia, ib, b.order));
+                }
             }
         }
     }
@@ -2156,6 +2170,23 @@ mod tests {
             "momentum drift too large on pre-built molecules: {:e}",
             d1.momentum_drift
         );
+    }
+
+    #[test]
+    fn missing_species_for_molecule_is_rejected_by_validate_and_safe_in_spawn() {
+        let mut cfg = SimConfig::hydrocarbons(); // Only H, C (no O!)
+        cfg.molecules.push(crate::config::MoleculeSpawn {
+            template_id: "ethanol".into(), // C2H6O (9 atoms, bond index 8!)
+            count: 1,
+        });
+        assert!(cfg.validate().is_err(), "validate must reject molecule with missing species 'O'");
+
+        // Even if someone calls spawn_particles directly without validate, it must never produce OOB bond indices.
+        let mut rng = Rng::new(cfg.seed);
+        let (particles, bonds) = spawn_particles(&cfg, &mut rng);
+        for &(a, b, _) in &bonds {
+            assert!(a < particles.len() && b < particles.len(), "OOB bond ({a}, {b}) for len {}", particles.len());
+        }
     }
 
     #[test]

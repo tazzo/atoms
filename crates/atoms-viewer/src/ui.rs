@@ -990,7 +990,14 @@ pub fn build_ui(
                 .collect();
             let fname = if clean_name.is_empty() { "custom".into() } else { clean_name };
             let path = PathBuf::from(format!("presets/{fname}.toml"));
-            if let Some(cfg) = ui_state.draft_config.as_ref() {
+            if let Some(cfg) = ui_state.draft_config.as_mut() {
+                for m in cfg.molecules.clone() {
+                    if m.count > 0 {
+                        if let Some(tpl) = find_molecule_template(&m.template_id) {
+                            cfg.ensure_species_for_template(&tpl);
+                        }
+                    }
+                }
                 match cfg.validate().map_err(|e| e.into()).and_then(|()| cfg.write_toml_file(&path)) {
                     Ok(()) => {
                         ui_state.status_message =
@@ -1022,9 +1029,19 @@ pub fn build_ui(
             }
         }
         if apply_now {
-            if let Some(cfg) = ui_state.draft_config.clone() {
+            if let Some(mut cfg) = ui_state.draft_config.clone() {
+                for m in cfg.molecules.clone() {
+                    if m.count > 0 {
+                        if let Some(tpl) = find_molecule_template(&m.template_id) {
+                            cfg.ensure_species_for_template(&tpl);
+                        }
+                    }
+                }
                 match cfg.validate() {
-                    Ok(()) => ui_state.pending_apply_config = Some(cfg),
+                    Ok(()) => {
+                        ui_state.draft_config = Some(cfg.clone());
+                        ui_state.pending_apply_config = Some(cfg);
+                    }
                     Err(e) => {
                         ui_state.status_message =
                             Some((format!("Invalid mix: {e}"), std::time::Instant::now()));

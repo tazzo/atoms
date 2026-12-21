@@ -796,8 +796,17 @@ impl SimConfig {
             return Err(format!("dimension must be 2 or 3, got {}", self.dimension));
         }
         for m in &self.molecules {
-            if m.count > 0 && crate::templates::find_molecule_template(&m.template_id).is_none() {
-                return Err(format!("unknown molecule template '{}'", m.template_id));
+            if m.count > 0 {
+                let tpl = crate::templates::find_molecule_template(&m.template_id)
+                    .ok_or_else(|| format!("unknown molecule template '{}'", m.template_id))?;
+                for a in &tpl.atoms {
+                    if !self.species.iter().any(|s| s.symbol == a.symbol) {
+                        return Err(format!(
+                            "molecule '{}' requires species '{}' (missing from species list)",
+                            tpl.id, a.symbol
+                        ));
+                    }
+                }
             }
         }
         if self.species.is_empty() || (self.total_particles() == 0 && self.total_template_atoms() == 0) {

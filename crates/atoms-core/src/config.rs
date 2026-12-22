@@ -115,6 +115,10 @@ pub struct ForceConfig {
     /// Evaluate quantum bond exchanges every `quantum_interval` steps.
     #[serde(default = "default_quantum_interval")]
     pub quantum_interval: u64,
+    /// Uniform downward gravitational acceleration along -Y (active in SoftWalls mode only;
+    /// skipped in Periodic mode so vertical wraparound never breaks energy conservation).
+    #[serde(default)]
+    pub gravity: f64,
 }
 
 fn default_polarity_boost() -> f64 {
@@ -195,6 +199,7 @@ impl Default for ForceConfig {
             quantum_radius: default_quantum_radius(),
             quantum_beta: default_quantum_beta(),
             quantum_interval: default_quantum_interval(),
+            gravity: 0.0,
         }
     }
 }
@@ -648,6 +653,7 @@ impl SimConfig {
                     .parse::<u64>()
                     .map_err(|_| format!("invalid u64 for '{key}': '{val}'"))?
             }
+            "gravity" | "forces.gravity" => self.forces.gravity = parse_f64()?,
             _ => return Err(format!("unknown config key '{key}' (run with --list-keys)")),
         }
         Ok(())

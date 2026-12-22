@@ -362,6 +362,12 @@ pub fn build_ui(
                         ui.monospace(format!("{:>8.2}", diag.energy.repulsion + diag.energy.wall));
                         ui.end_row();
 
+                        if sim.config.forces.gravity.abs() > 1e-6 || diag.energy.gravity.abs() > 1e-6 {
+                            ui.label(RichText::new("Gravity (mgy)").color(Color32::from_rgb(205, 195, 140)));
+                            ui.monospace(format!("{:>8.2}", diag.energy.gravity));
+                            ui.end_row();
+                        }
+
                         ui.label(RichText::new("Valence penalty").color(Color32::from_rgb(240, 125, 165)));
                         ui.monospace(format!("{:>8.2}", diag.energy.valence));
                         ui.end_row();
@@ -491,6 +497,10 @@ pub fn build_ui(
                         changed |= ui
                             .add(egui::Slider::new(&mut sim.config.forces.bond_core_shrink, 0.60..=1.0).text("Core shrink"))
                             .on_hover_text("Pulls bonded atom cores closer so nothing passes between them")
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut sim.config.forces.gravity, 0.0..=5.0).text("Gravity g"))
+                            .on_hover_text("Uniform downward pull (-Y) toward the floor. Active in SoftWalls mode (disabled in Periodic).")
                             .changed();
 
                         if changed {

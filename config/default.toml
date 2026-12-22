@@ -36,6 +36,7 @@ enable_quantum_exchange = true
 quantum_radius = 2.15
 quantum_beta = 0.9
 quantum_interval = 60
+gravity = 0.0
 
 [[species]]
 symbol = "H"

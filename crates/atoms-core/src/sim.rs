@@ -111,6 +111,7 @@ pub struct EnergyBreakdown {
     pub angle: f64,
     pub electrostatic: f64,
     pub wall: f64,
+    pub gravity: f64,
     /// Kinetic energy absorbed and stored inside locked bonds (released back when bonds break).
     pub internal: f64,
 }
@@ -124,6 +125,7 @@ impl EnergyBreakdown {
             + self.angle
             + self.electrostatic
             + self.wall
+            + self.gravity
             + self.internal
     }
 }
@@ -1454,6 +1456,8 @@ impl Simulation {
 
         // Smooth wall repulsion
         let t_w = self.profiler.start();
+        let mut pe_grav = 0.0;
+        let grav = if !is_periodic { forces.gravity } else { 0.0 };
         if !is_periodic {
             let weps = self.config.wall.epsilon;
             let wrc = self.config.wall.cutoff;
@@ -1469,6 +1473,11 @@ impl Simulation {
                 let (pe_y1, fy1) = soft_wall_1d(box_size[1] - p.pos.y, weps, wrc);
                 p.acc.y += (fy0 - fy1) * inv_m;
                 pe_wall += pe_y0 + pe_y1;
+
+                if grav != 0.0 {
+                    p.acc.y -= grav;
+                    pe_grav += p.mass * grav * p.pos.y;
+                }
 
                 if !is_2d {
                     let (pe_z0, fz0) = soft_wall_1d(p.pos.z, weps, wrc);
@@ -1488,6 +1497,7 @@ impl Simulation {
             angle: pe_angle,
             electrostatic: pe_elec,
             wall: pe_wall,
+            gravity: pe_grav,
             internal: self.locked_bonds.values().map(|lb| lb.stored).sum(),
         };
     }
@@ -2572,6 +2582,36 @@ mod tests {
         assert_eq!(d1.molecules.bonded_molecules, 10, "all 10 glucoses must remain intact");
         assert_eq!(d1.bond_count, 240);
         assert!(d1.energy_drift_rel.abs() < 1e-3, "drift too high: {:e}", d1.energy_drift_rel);
+    }
+
+    #[test]
+    fn gravity_conserves_energy_and_pulls_atoms_downward() {
+        let mut cfg = SimConfig::repulsion_only();
+        cfg.dimension = 3;
+        cfg.boundary = BoundaryMode::SoftWalls;
+        cfg.box_size = [18.0, 18.0, 18.0];
+        cfg.dt = 0.002;
+        cfg.forces.gravity = 1.5;
+        let mut sim = Simulation::new(cfg).unwrap();
+        let mean_y0: f64 =
+            sim.particles.iter().map(|p| p.pos.y).sum::<f64>() / sim.particles.len() as f64;
+        sim.step_n(2_500);
+        let mean_y1: f64 =
+            sim.particles.iter().map(|p| p.pos.y).sum::<f64>() / sim.particles.len() as f64;
+        let d = sim.diagnostics();
+        eprintln!(
+            "gravity test: mean_y {mean_y0:.2} -> {mean_y1:.2} | PE_grav={:.2} dE/E0={:e}",
+            d.energy.gravity, d.energy_drift_rel
+        );
+        assert!(
+            mean_y1 < mean_y0 - 2.0,
+            "gravity should pull atoms downward: {mean_y0:.2} -> {mean_y1:.2}"
+        );
+        assert!(
+            d.energy_drift_rel.abs() < 1e-4,
+            "gravity energy drift too high: {:e}",
+            d.energy_drift_rel
+        );
     }
 
     #[test]
